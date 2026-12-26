@@ -12,12 +12,15 @@ final class CoreMotionSkyTracker: NSObject, ObservableObject, CLLocationManagerD
     @Published var azimuthDeg: Double = 180.0
     @Published var elevationDeg: Double = 32.0
     @Published var compassTracking: Bool = true
-    @Published var referenceFrameLabel: String = "CoreMotion True North"
+    @Published var referenceFrameLabel: String = "True North (CoreMotion)"
     @Published var manualAzOffsetDeg: Double = 0.0
 
     var camFwd: SIMD3<Float> = SIMD3<Float>(0, 1, 0)
     var camRight: SIMD3<Float> = SIMD3<Float>(1, 0, 0)
     var camUp: SIMD3<Float> = SIMD3<Float>(0, 0, 1)
+
+    private var hasSmoothInit = false
+    private var lastHudPublish: TimeInterval = 0
 
     override init() {
         super.init()
@@ -52,15 +55,21 @@ final class CoreMotionSkyTracker: NSObject, ObservableObject, CLLocationManagerD
         motion.startDeviceMotionUpdates(using: frame, to: .main) { [weak self] data, _ in
             guard let self = self, self.compassTracking, let dm = data else { return }
             let m = dm.attitude.rotationMatrix
-            let fwdRef = SIMD3<Float>(Float(-m.m13), Float(-m.m23), Float(-m.m33))
-            let rightRef = SIMD3<Float>(Float(m.m11), Float(m.m21), Float(m.m31))
-            let upRef = SIMD3<Float>(Float(m.m12), Float(m.m22), Float(m.m32))
 
+            // Apple CMRotationMatrix transforms Ref -> Device, so device axes in Reference (NWU) frame are the ROWS:
+            let rightNWU = SIMD3<Float>(Float(m.m11), Float(m.m12), Float(m.m13))
+            let upNWU    = SIMD3<Float>(Float(m.m21), Float(m.m22), Float(m.m23))
+            let fwdNWU   = SIMD3<Float>(Float(-m.m31), Float(-m.m32), Float(-m.m33))
+
+            // Convert Apple NWU (X=North, Y=West, Z=Up) -> Astronomical ENU (X=East, Y=North, Z=Up)
             func nwuToEnu(_ v: SIMD3<Float>) -> SIMD3<Float> {
                 simd_normalize(SIMD3<Float>(-v.y, v.x, v.z))
             }
 
-            var f = nwuToEnu(fwdRef), r = nwuToEnu(rightRef), u = nwuToEnu(upRef)
+            var f = nwuToEnu(fwdNWU)
+            var r = nwuToEnu(rightNWU)
+            var u = nwuToEnu(upNWU)
+
             if abs(self.manualAzOffsetDeg) > 0.01 {
                 let rad = Float(self.manualAzOffsetDeg * .pi / 180.0)
                 let c = cos(rad), s = sin(rad)
@@ -69,13 +78,34 @@ final class CoreMotionSkyTracker: NSObject, ObservableObject, CLLocationManagerD
                 }
                 f = rotZ(f); r = rotZ(r); u = rotZ(u)
             }
-            self.camFwd = f; self.camRight = r; self.camUp = u
-            self.azimuthDeg = (atan2(Double(f.x), Double(f.y)) * 180.0 / .pi + 360.0).truncatingRemainder(dividingBy: 360.0)
-            self.elevationDeg = asin(max(-1.0, min(1.0, Double(f.z)))) * 180.0 / .pi
+
+            // Silky-smooth orthonormal low-pass filter to remove hand tremor at 60Hz
+            if !self.hasSmoothInit {
+                self.camFwd = f; self.camRight = r; self.camUp = u
+                self.hasSmoothInit = true
+            } else {
+                let a: Float = 0.24
+                let sf = simd_normalize(self.camFwd * (1 - a) + f * a)
+                let suRaw = simd_normalize(self.camUp * (1 - a) + u * a)
+                let sr = simd_normalize(simd_cross(sf, suRaw))
+                let su = simd_normalize(simd_cross(sr, sf))
+                self.camFwd = sf
+                self.camRight = sr
+                self.camUp = su
+            }
+
+            // Throttle HUD text updates to 10Hz so SwiftUI doesn't stutter at 60Hz
+            let now = Date().timeIntervalSince1970
+            if now - self.lastHudPublish > 0.10 {
+                self.lastHudPublish = now
+                self.azimuthDeg = (atan2(Double(self.camFwd.x), Double(self.camFwd.y)) * 180.0 / .pi + 360.0).truncatingRemainder(dividingBy: 360.0)
+                self.elevationDeg = asin(max(-1.0, min(1.0, Double(self.camFwd.z)))) * 180.0 / .pi
+            }
         }
     }
 
     func updateManualCamera(azDeg: Double, elDeg: Double) {
+        self.hasSmoothInit = false
         self.azimuthDeg = (azDeg.truncatingRemainder(dividingBy: 360.0) + 360.0).truncatingRemainder(dividingBy: 360.0)
         self.elevationDeg = max(-85.0, min(89.0, elDeg))
         let a = Float(self.azimuthDeg * .pi / 180.0)
