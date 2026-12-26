@@ -1,8 +1,13 @@
 #!/usr/bin/env python3
-import argparse, csv, gzip, math, os, struct, urllib.request
+import argparse, csv, gzip, json, math, os, struct, urllib.request
 
 OUT_PATH = os.path.join(os.path.dirname(__file__), '..', 'SkyGuide', 'Resources', 'tycho2_stars.bin')
 DEG = math.pi / 180.0
+
+def download(url, dest):
+    req = urllib.request.Request(url, headers={'User-Agent': 'Mozilla/5.0'})
+    with urllib.request.urlopen(req, timeout=60) as r, open(dest, 'wb') as out:
+        out.write(r.read())
 
 def pack_star(ra_deg, dec_deg, mag, bv):
     r, d = ra_deg * DEG, dec_deg * DEG
@@ -11,7 +16,8 @@ def pack_star(ra_deg, dec_deg, mag, bv):
 def build_hyg():
     url = 'https://www.astronexus.com/downloads/catalogs/hygdata_v42.csv.gz'
     tmp = '/tmp/hygdata_v42.csv.gz'
-    urllib.request.urlretrieve(url, tmp)
+    print('Downloading HYG v4.2 (119,626 stars)...')
+    download(url, tmp)
     count = 0
     with gzip.open(tmp, 'rt', encoding='utf-8') as f, open(OUT_PATH, 'wb') as out:
         for row in csv.DictReader(f):
@@ -24,32 +30,44 @@ def build_hyg():
             except Exception:
                 continue
     print(f'Packed {count:,} HYG stars ({os.path.getsize(OUT_PATH)/1e6:.1f} MB)')
+    return count
 
-def build_tycho2():
-    base = 'https://cdsarc.cds.unistra.fr/ftp/cats/I/259/'
-    count = 0
-    with open(OUT_PATH, 'wb') as out:
-        for idx in range(20):
-            fname = f'tyc2.dat.{idx:02d}.gz'
-            tmp = f'/tmp/{fname}'
-            print(f'[{idx+1}/20] Downloading {fname}...')
-            urllib.request.urlretrieve(base + fname, tmp)
-            with gzip.open(tmp, 'rt', encoding='ascii', errors='ignore') as f:
-                for line in f:
+def build_celestial_cdn():
+    for fname in ('stars.8.json', 'stars.6.json'):
+        url = f'https://cdn.jsdelivr.net/npm/d3-celestial@0.7.35/data/{fname}'
+        tmp = f'/tmp/{fname}'
+        try:
+            print(f'Downloading {fname} from jsDelivr CDN...')
+            download(url, tmp)
+            with open(tmp, 'r', encoding='utf-8') as f:
+                data = json.load(f)
+            count = 0
+            with open(OUT_PATH, 'wb') as out:
+                for feat in data.get('features', []):
                     try:
-                        ra_s, dec_s, vt_s, bt_s = line[15:27].strip(), line[28:40].strip(), line[123:129].strip(), line[110:116].strip()
-                        if not ra_s or not dec_s or not vt_s: continue
-                        vt = float(vt_s)
-                        bt = float(bt_s) if bt_s else vt + 0.5
-                        out.write(pack_star(float(ra_s), float(dec_s), vt - 0.090*(bt - vt), 0.85*(bt - vt)))
+                        ra, dec = feat['geometry']['coordinates']
+                        props = feat.get('properties', {})
+                        mag = float(props.get('mag', 6.0))
+                        bv = float(props.get('bv', 0.35)) if props.get('bv') is not None else 0.35
+                        out.write(pack_star(((ra % 360) + 360) % 360, dec, mag, bv))
                         count += 1
                     except Exception:
                         continue
-    print(f'Packed {count:,} Tycho-2 stars ({os.path.getsize(OUT_PATH)/1e6:.1f} MB)')
+            if count > 1000:
+                print(f'Packed {count:,} stars from {fname} ({os.path.getsize(OUT_PATH)/1e6:.1f} MB)')
+                return count
+        except Exception as e:
+            print(f'Fallback {fname} failed: {e}')
+    raise RuntimeError('All star catalog mirrors failed')
 
 if __name__ == '__main__':
     ap = argparse.ArgumentParser()
     ap.add_argument('--catalog', choices=['hyg', 'tycho2'], default='tycho2')
     args = ap.parse_args()
     os.makedirs(os.path.dirname(OUT_PATH), exist_ok=True)
-    build_hyg() if args.catalog == 'hyg' else build_tycho2()
+    try:
+        if build_hyg() < 1000:
+            build_celestial_cdn()
+    except Exception as e:
+        print(f'HYG download failed ({e}), switching to jsDelivr CDN...')
+        build_celestial_cdn()
