@@ -17,8 +17,9 @@ final class MetalStarfieldRenderer: NSObject, MTKViewDelegate {
     private(set) var starCount: Int = 0
 
     let tracker: CoreMotionSkyTracker
-    var fovDeg: Float = 72.0
+    var fovDeg: Float = 68.0
     var seeThroughGround: Bool = true
+    var arMode: Bool = false
 
     init?(mtkView: MTKView, tracker: CoreMotionSkyTracker) {
         guard let dev = MTLCreateSystemDefaultDevice(), let q = dev.makeCommandQueue() else { return nil }
@@ -26,6 +27,8 @@ final class MetalStarfieldRenderer: NSObject, MTKViewDelegate {
         super.init()
         mtkView.device = dev
         mtkView.colorPixelFormat = .bgra8Unorm
+        mtkView.isOpaque = false
+        mtkView.backgroundColor = .clear
         mtkView.clearColor = MTLClearColor(red: 0.012, green: 0.018, blue: 0.048, alpha: 1.0)
         mtkView.preferredFramesPerSecond = 60
         mtkView.delegate = self
@@ -84,7 +87,12 @@ final class MetalStarfieldRenderer: NSObject, MTKViewDelegate {
     }
 
     func mtkView(_ view: MTKView, drawableSizeWillChange size: CGSize) {}
+
     func draw(in view: MTKView) {
+        view.clearColor = arMode
+            ? MTLClearColor(red: 0.0, green: 0.0, blue: 0.0, alpha: 0.0)
+            : MTLClearColor(red: 0.012, green: 0.018, blue: 0.048, alpha: 1.0)
+
         guard let pipe = pipeline, let sBuf = starBuffer, starCount > 0,
               let rpd = view.currentRenderPassDescriptor, let drawable = view.currentDrawable,
               let cmd = queue.makeCommandBuffer(), let enc = cmd.makeRenderCommandEncoder(descriptor: rpd) else { return }

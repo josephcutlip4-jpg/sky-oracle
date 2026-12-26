@@ -7,6 +7,7 @@ struct MetalSkyView: UIViewRepresentable {
     @ObservedObject var tracker: CoreMotionSkyTracker
     @Binding var fovDeg: Float
     @Binding var seeThroughGround: Bool
+    @Binding var arMode: Bool
     @Binding var loadedStarCount: Int
 
     func makeCoordinator() -> Coordinator { Coordinator() }
@@ -14,8 +15,11 @@ struct MetalSkyView: UIViewRepresentable {
 
     func makeUIView(context: Context) -> MTKView {
         let view = MTKView()
+        view.isOpaque = false
+        view.backgroundColor = .clear
         if let r = MetalStarfieldRenderer(mtkView: view, tracker: tracker) {
             r.seeThroughGround = seeThroughGround
+            r.arMode = arMode
             context.coordinator.renderer = r
             DispatchQueue.main.async { self.loadedStarCount = r.starCount }
         }
@@ -25,6 +29,7 @@ struct MetalSkyView: UIViewRepresentable {
     func updateUIView(_ uiView: MTKView, context: Context) {
         context.coordinator.renderer?.fovDeg = fovDeg
         context.coordinator.renderer?.seeThroughGround = seeThroughGround
+        context.coordinator.renderer?.arMode = arMode
     }
 }
 
@@ -52,6 +57,14 @@ struct SkyGuideView: View {
     @State private var starCount: Int = 0
     @State private var nightVision: Bool = false
 
+    // Live Camera AR + Surreal 3D Visuals
+    @State private var arMode: Bool = false
+    @State private var arCameraOpacity: Double = 0.72
+    @State private var showSurreal3D: Bool = true
+    @State private var showMeteors: Bool = true
+    @State private var showOutdoorLandscape: Bool = true
+
+    // Sky Preferences toggles
     @State private var showConstellations: Bool = true
     @State private var showAurora: Bool = true
     @State private var showMilkyWay: Bool = true
@@ -140,7 +153,7 @@ struct SkyGuideView: View {
         let k: Float = 2.0 / (1.0 + cz)
         let sx: Float = w * 0.5 + cx * k * scale
         let sy: Float = h * 0.5 - cy * k * scale
-        if sx < -120 || sx > w + 120 || sy < -120 || sy > h + 120 { return nil }
+        if sx < -140 || sx > w + 140 || sy < -140 || sy > h + 140 { return nil }
         return CGPoint(x: CGFloat(sx), y: CGFloat(sy))
     }
 
@@ -151,7 +164,7 @@ struct SkyGuideView: View {
     private func handleTap(at pt: CGPoint, in size: CGSize) {
         let eqToEnu = SkyLoreCatalog.eqToEnuMatrix(latDeg: tracker.latitude, lonDeg: tracker.longitude)
         var best: SkyObjectInfo? = nil
-        var bestDist: CGFloat = 40.0
+        var bestDist: CGFloat = 44.0
         for obj in allInspectableObjects() {
             let enu = eqToEnu * obj.eqVec
             if let p = project(enu: enu, size: size) {
@@ -174,6 +187,19 @@ struct SkyGuideView: View {
         fovDeg = 42.0; baseFov = 42.0
         selectedObject = obj
         showSearch = false
+    }
+
+    private func toggleARMode() {
+        withAnimation(.easeInOut(duration: 0.3)) {
+            arMode.toggle()
+        }
+        if arMode {
+            fovDeg = 63.0
+            baseFov = 63.0
+            if !tracker.compassTracking {
+                tracker.toggleCompassTracking()
+            }
+        }
     }
 
     private func applyManualLocation() {
@@ -201,7 +227,7 @@ struct SkyGuideView: View {
     }
 
     private func drawSoftBands(ctx: GraphicsContext, size: CGSize, eqToEnu: simd_float3x3, solarSystem: [SkyObjectInfo], t: TimeInterval) {
-        if showAtmosphere {
+        if showAtmosphere && !arMode {
             var sunAlt: Double = -20.0
             if let sun = solarSystem.first(where: { $0.name == "Sun" }) {
                 let enu = eqToEnu * sun.eqVec
@@ -235,8 +261,9 @@ struct SkyGuideView: View {
                 }
                 let styleOuter = StrokeStyle(lineWidth: 68, lineCap: .round, lineJoin: .round)
                 let styleInner = StrokeStyle(lineWidth: 26, lineCap: .round, lineJoin: .round)
-                layer.stroke(mwPath, with: .color(Color(red: 0.35, green: 0.50, blue: 0.88).opacity(0.11)), style: styleOuter)
-                layer.stroke(mwPath, with: .color(Color(red: 0.65, green: 0.78, blue: 1.0).opacity(0.08)), style: styleInner)
+                let alphaMul: Double = arMode ? 0.72 : 1.0
+                layer.stroke(mwPath, with: .color(Color(red: 0.35, green: 0.50, blue: 0.88).opacity(0.11 * alphaMul)), style: styleOuter)
+                layer.stroke(mwPath, with: .color(Color(red: 0.65, green: 0.78, blue: 1.0).opacity(0.08 * alphaMul)), style: styleInner)
             }
         }
 
@@ -265,10 +292,173 @@ struct SkyGuideView: View {
                         } else { prev = nil }
                     }
                     let col = band == 0
-                        ? Color(red: 0.12, green: 0.92, blue: 0.62).opacity(0.14)
-                        : Color(red: 0.48, green: 0.32, blue: 0.92).opacity(0.09)
+                        ? Color(red: 0.12, green: 0.92, blue: 0.62).opacity(0.15)
+                        : Color(red: 0.48, green: 0.32, blue: 0.92).opacity(0.10)
                     layer.stroke(aPath, with: .color(col), style: ribbonStyle)
                 }
+            }
+        }
+
+        // Occasional subtle shooting star / meteor across high sky
+        if showMeteors {
+            let cycle: Double = 9.5
+            let localT: Double = t.truncatingRemainder(dividingBy: cycle)
+            if localT < 0.85 {
+                let prog: Double = localT / 0.85
+                let seed: Double = floor(t / cycle)
+                let startX: CGFloat = CGFloat(0.15 + (sin(seed * 12.9898) * 0.5 + 0.5) * 0.65) * size.width
+                let startY: CGFloat = CGFloat(0.08 + (cos(seed * 78.233) * 0.5 + 0.5) * 0.32) * size.height
+                let dx: CGFloat = size.width * 0.24 * (sin(seed * 3.1) >= 0 ? 1 : -1)
+                let dy: CGFloat = size.height * 0.16
+                let head = CGPoint(x: startX + dx * CGFloat(prog), y: startY + dy * CGFloat(prog))
+                let tailProg = max(0.0, prog - 0.28)
+                let tail = CGPoint(x: startX + dx * CGFloat(tailProg), y: startY + dy * CGFloat(tailProg))
+                let fade = sin(prog * Double.pi)
+                var mPath = Path()
+                mPath.move(to: tail); mPath.addLine(to: head)
+                let grad = Gradient(colors: [.clear, Color(red: 0.72, green: 0.92, blue: 1.0).opacity(0.75 * fade), Color.white.opacity(0.95 * fade)])
+                ctx.stroke(mPath, with: .linearGradient(grad, startPoint: tail, endPoint: head), lineWidth: 1.8)
+            }
+        }
+    }
+
+    private func hillElevationDeg(azDeg: Double) -> Double {
+        let r = azDeg * Self.degToRad
+        return 1.6 + 2.2 * sin(r * 2.0 + 0.4) + 1.5 * cos(r * 3.0 - 0.7) + 0.9 * sin(r * 5.0 + 1.2)
+    }
+
+    private func drawOutdoorLandscape(ctx: GraphicsContext, size: CGSize, t: TimeInterval) {
+        guard showOutdoorLandscape && !arMode else { return }
+        let degToRad = Self.degToRad
+        let groundAlpha: Double = seeThroughGround ? 0.58 : 0.96
+
+        // 1. Project 360° rolling hill horizon crest & fill meadow ground below it
+        var ridgePts: [CGPoint] = []
+        for deg in stride(from: 0.0, through: 360.0, by: 4.0) {
+            let azR = Float(deg * degToRad)
+            let elR = Float(hillElevationDeg(azDeg: deg) * degToRad)
+            let enu = SIMD3<Float>(cos(elR) * sin(azR), cos(elR) * cos(azR), sin(elR))
+            if let p = project(enu: enu, size: size) {
+                ridgePts.append(p)
+            }
+        }
+
+        // Fill subtle nocturnal meadow ground polygon using screen-space horizon strips
+        if ridgePts.count >= 2 {
+            var segs: [[CGPoint]] = []
+            var cur: [CGPoint] = []
+            for p in ridgePts {
+                if let last = cur.last, hypot(p.x - last.x, p.y - last.y) > size.width * 0.45 {
+                    if cur.count >= 2 { segs.append(cur) }
+                    cur = [p]
+                } else {
+                    cur.append(p)
+                }
+            }
+            if cur.count >= 2 { segs.append(cur) }
+
+            let meadowGrad = Gradient(colors: [
+                Color(red: 0.03, green: 0.07, blue: 0.08).opacity(groundAlpha),
+                Color(red: 0.012, green: 0.032, blue: 0.034).opacity(groundAlpha),
+                Color(red: 0.005, green: 0.012, blue: 0.016).opacity(groundAlpha)
+            ])
+            let mistGrad = Gradient(colors: [
+                Color(red: 0.14, green: 0.28, blue: 0.36).opacity(0.24 * groundAlpha),
+                .clear
+            ])
+
+            for seg in segs {
+                var fillPath = Path()
+                fillPath.move(to: CGPoint(x: seg.first!.x, y: size.height + 60))
+                for p in seg { fillPath.addLine(to: p) }
+                fillPath.addLine(to: CGPoint(x: seg.last!.x, y: size.height + 60))
+                fillPath.closeSubpath()
+                ctx.fill(
+                    fillPath,
+                    with: .linearGradient(meadowGrad, startPoint: CGPoint(x: 0, y: size.height * 0.45), endPoint: CGPoint(x: 0, y: size.height))
+                )
+
+                var crestPath = Path()
+                for (i, p) in seg.enumerated() {
+                    if i == 0 { crestPath.move(to: p) } else { crestPath.addLine(to: p) }
+                }
+                ctx.drawLayer { layer in
+                    layer.addFilter(.blur(radius: 10))
+                    layer.stroke(crestPath, with: .linearGradient(mistGrad, startPoint: CGPoint(x: 0, y: 0), endPoint: CGPoint(x: 0, y: size.height)), lineWidth: 16)
+                }
+            }
+        }
+
+        // 2. 360° Layered moonlit pine/evergreen silhouettes & swaying grass tufts along the ridge
+        let treeColor = Color(red: 0.010, green: 0.026, blue: 0.028).opacity(min(1.0, groundAlpha + 0.12))
+        let rimColor = Color(red: 0.16, green: 0.34, blue: 0.38).opacity(0.22 * groundAlpha)
+
+        for idx in 0..<46 {
+            let az = (Double(idx) * 7.826 + sin(Double(idx) * 2.3) * 2.6).truncatingRemainder(dividingBy: 360.0)
+            // Leave natural open clearings in the treeline
+            if (idx % 9 == 0) || (idx % 13 == 0) { continue }
+            let baseEl = hillElevationDeg(azDeg: az) - 0.6
+            let heightDeg = 3.2 + (sin(Double(idx) * 4.7) * 0.5 + 0.5) * 5.8
+            let sway = sin(t * 0.7 + Double(idx) * 0.9) * 0.14
+
+            let azR = Float(az * degToRad)
+            let azTipR = Float((az + sway) * degToRad)
+            let bElR = Float(baseEl * degToRad)
+            let tElR = Float((baseEl + heightDeg) * degToRad)
+
+            let baseEnu = SIMD3<Float>(cos(bElR) * sin(azR), cos(bElR) * cos(azR), sin(bElR))
+            let tipEnu  = SIMD3<Float>(cos(tElR) * sin(azTipR), cos(tElR) * cos(azTipR), sin(tElR))
+
+            if let pb = project(enu: baseEnu, size: size), let pt = project(enu: tipEnu, size: size) {
+                let dx = pt.x - pb.x
+                let dy = pt.y - pb.y
+                let h = hypot(dx, dy)
+                if h < 6 || h > size.height * 0.65 { continue }
+                let ux = dx / h, uy = dy / h
+                let px = -uy, py = ux
+
+                // 3-tier organic conifer silhouette
+                var treePath = Path()
+                let tiers: [(CGFloat, CGFloat, CGFloat)] = [
+                    (0.08, 0.44, 0.30),
+                    (0.32, 0.70, 0.24),
+                    (0.56, 1.00, 0.16)
+                ]
+                for (bFrac, tFrac, wFrac) in tiers {
+                    let bPt = CGPoint(x: pb.x + ux * h * bFrac, y: pb.y + uy * h * bFrac)
+                    let tPt = CGPoint(x: pb.x + ux * h * tFrac, y: pb.y + uy * h * tFrac)
+                    let hw = h * wFrac
+                    treePath.move(to: tPt)
+                    treePath.addLine(to: CGPoint(x: bPt.x + px * hw, y: bPt.y + py * hw))
+                    treePath.addLine(to: CGPoint(x: bPt.x - px * hw, y: bPt.y - py * hw))
+                    treePath.closeSubpath()
+                }
+                ctx.fill(treePath, with: .color(treeColor))
+                ctx.stroke(treePath, with: .color(rimColor), lineWidth: 0.6)
+            }
+        }
+
+        // 3. Subtle drifting fireflies hovering over the nocturnal meadow
+        for fIdx in 0..<14 {
+            let baseAz = Double(fIdx) * 25.7 + sin(t * 0.22 + Double(fIdx) * 1.7) * 4.5
+            let azWrap = (baseAz + 360.0).truncatingRemainder(dividingBy: 360.0)
+            let el = hillElevationDeg(azDeg: azWrap) + 0.8 + (sin(t * 0.55 + Double(fIdx) * 2.1) * 0.5 + 0.5) * 3.2
+            let pulse = max(0.0, sin(t * 1.3 + Double(fIdx) * 1.9))
+            if pulse < 0.15 { continue }
+            let azR = Float(azWrap * degToRad)
+            let elR = Float(el * degToRad)
+            let enu = SIMD3<Float>(cos(elR) * sin(azR), cos(elR) * cos(azR), sin(elR))
+            if let p = project(enu: enu, size: size) {
+                let r: CGFloat = 4.2
+                let grad = Gradient(colors: [
+                    Color(red: 0.92, green: 1.0, blue: 0.55).opacity(0.72 * pulse),
+                    Color(red: 0.55, green: 0.95, blue: 0.45).opacity(0.18 * pulse),
+                    .clear
+                ])
+                ctx.fill(
+                    Path(ellipseIn: CGRect(x: p.x - r, y: p.y - r, width: r * 2, height: r * 2)),
+                    with: .radialGradient(grad, center: p, startRadius: 0.4, endRadius: r)
+                )
             }
         }
     }
@@ -324,18 +514,17 @@ struct SkyGuideView: View {
         for (lbl, az) in cardinals {
             let rad: Float = Float(az * degToRad)
             if let p = project(enu: SIMD3<Float>(sin(rad), cos(rad), 0.025), size: size) {
-                ctx.draw(Text(lbl).font(.system(size: 11, weight: .bold)).foregroundColor(.white.opacity(0.72)), at: p)
+                ctx.draw(Text(lbl).font(.system(size: 11, weight: .bold)).foregroundColor(.white.opacity(0.75)), at: p)
             }
         }
     }
 
-    private func drawConstellations(ctx: GraphicsContext, size: CGSize, eqToEnu: simd_float3x3) {
+    private func drawConstellations(ctx: GraphicsContext, size: CGSize, eqToEnu: simd_float3x3, t: TimeInterval) {
         guard showConstellations else { return }
         let center = CGPoint(x: size.width * 0.5, y: size.height * 0.5)
 
-        // Find constellation closest to screen center for luminous center-focus glow
         var focusId: String? = nil
-        var bestFocusDist: CGFloat = 170.0
+        var bestFocusDist: CGFloat = 175.0
         for c in Self.allConstellations {
             let enu = eqToEnu * c.labelVec
             if !seeThroughGround && enu.z < -0.05 { continue }
@@ -348,6 +537,7 @@ struct SkyGuideView: View {
         var dimPath = Path()
         var focusPath = Path()
         var focusNodes: [CGPoint] = []
+        var focusSegs: [(CGPoint, CGPoint)] = []
 
         for c in Self.allConstellations {
             let isFocus = (c.id == focusId)
@@ -360,6 +550,7 @@ struct SkyGuideView: View {
                         if let pr = prev, hypot(p.x - pr.x, p.y - pr.y) < size.width * 0.65 {
                             if isFocus {
                                 focusPath.move(to: pr); focusPath.addLine(to: p)
+                                focusSegs.append((pr, p))
                             } else {
                                 dimPath.move(to: pr); dimPath.addLine(to: p)
                             }
@@ -373,7 +564,7 @@ struct SkyGuideView: View {
                 let enuL = eqToEnu * c.labelVec
                 if seeThroughGround || enuL.z >= -0.02, let lp = project(enu: enuL, size: size) {
                     let lblColor = isFocus
-                        ? Color(red: 0.70, green: 0.88, blue: 1.0).opacity(0.92)
+                        ? Color(red: 0.72, green: 0.90, blue: 1.0).opacity(0.95)
                         : Color(red: 0.55, green: 0.68, blue: 0.88).opacity(0.45)
                     ctx.draw(
                         Text(c.name.uppercased())
@@ -389,31 +580,190 @@ struct SkyGuideView: View {
         ctx.stroke(dimPath, with: .color(Color(red: 0.52, green: 0.70, blue: 0.96).opacity(0.22)), lineWidth: 0.85)
 
         if !focusPath.isEmpty {
+            let pulse = 0.75 + 0.25 * sin(t * 1.4)
             ctx.drawLayer { layer in
-                layer.addFilter(.blur(radius: 5))
-                layer.stroke(focusPath, with: .color(Color(red: 0.50, green: 0.80, blue: 1.0).opacity(0.65)), lineWidth: 3.5)
+                layer.addFilter(.blur(radius: 6))
+                layer.stroke(focusPath, with: .color(Color(red: 0.50, green: 0.82, blue: 1.0).opacity(0.62 * pulse)), lineWidth: 3.8)
             }
-            ctx.stroke(focusPath, with: .color(Color(red: 0.82, green: 0.94, blue: 1.0).opacity(0.88)), lineWidth: 1.3)
+            ctx.stroke(focusPath, with: .color(Color(red: 0.84, green: 0.95, blue: 1.0).opacity(0.88)), lineWidth: 1.35)
+
+            // Travelling luminous starlight motes gliding along the focused constellation
+            if showSurreal3D {
+                for (idx, seg) in focusSegs.enumerated() {
+                    let phase = (t * 0.28 + Double(idx) * 0.23).truncatingRemainder(dividingBy: 1.0)
+                    let px = seg.0.x + (seg.1.x - seg.0.x) * CGFloat(phase)
+                    let py = seg.0.y + (seg.1.y - seg.0.y) * CGFloat(phase)
+                    let r: CGFloat = 5.5
+                    let grad = Gradient(colors: [.white.opacity(0.9), Color.cyan.opacity(0.45), .clear])
+                    ctx.fill(
+                        Path(ellipseIn: CGRect(x: px - r, y: py - r, width: r * 2, height: r * 2)),
+                        with: .radialGradient(grad, center: CGPoint(x: px, y: py), startRadius: 0.5, endRadius: r)
+                    )
+                }
+            }
+
             for node in focusNodes {
-                ctx.fill(Path(ellipseIn: CGRect(x: node.x - 2.2, y: node.y - 2.2, width: 4.4, height: 4.4)), with: .color(.white.opacity(0.85)))
+                ctx.fill(Path(ellipseIn: CGRect(x: node.x - 2.2, y: node.y - 2.2, width: 4.4, height: 4.4)), with: .color(.white.opacity(0.9)))
             }
         }
     }
 
-    private func drawObjectsAndAudio(ctx: GraphicsContext, size: CGSize, eqToEnu: simd_float3x3, solarSystem: [SkyObjectInfo]) {
+    private func drawSurrealDeepSky(ctx: GraphicsContext, dso: SkyObjectInfo, p: CGPoint, t: TimeInterval) {
+        let zoomBoost: CGFloat = CGFloat(max(0.85, min(2.4, 72.0 / fovDeg)))
+        let isGalaxy = dso.category.lowercased().contains("galaxy")
+        let breath = 0.88 + 0.12 * sin(t * 0.7 + Double(dso.mag))
+
+        if isGalaxy && showSurreal3D {
+            // Surreal slowly rotating tilted spiral galaxy portal
+            let rot = t * 0.14
+            let rOuter: CGFloat = 18.0 * zoomBoost
+            ctx.drawLayer { layer in
+                layer.addFilter(.blur(radius: 5.5))
+                layer.translateBy(x: p.x, y: p.y)
+                layer.rotate(by: .radians(-0.45))
+                layer.scaleBy(x: 1.0, y: 0.44)
+                for arm in 0..<2 {
+                    var armPath = Path()
+                    let baseAng = rot + Double(arm) * Double.pi
+                    for step in 0...22 {
+                        let u = Double(step) / 22.0
+                        let ang = baseAng + u * 3.1
+                        let rad = CGFloat(u) * rOuter
+                        let pt = CGPoint(x: cos(ang) * rad, y: sin(ang) * rad)
+                        if step == 0 { armPath.move(to: pt) } else { armPath.addLine(to: pt) }
+                    }
+                    layer.stroke(armPath, with: .color(Color(red: 0.62, green: 0.78, blue: 1.0).opacity(0.45 * breath)), lineWidth: 3.2)
+                }
+                let coreGrad = Gradient(colors: [Color(red: 1.0, green: 0.94, blue: 0.80).opacity(0.85), Color(red: 0.68, green: 0.72, blue: 1.0).opacity(0.28), .clear])
+                layer.fill(
+                    Path(ellipseIn: CGRect(x: -rOuter * 0.7, y: -rOuter * 0.7, width: rOuter * 1.4, height: rOuter * 1.4)),
+                    with: .radialGradient(coreGrad, center: .zero, startRadius: 1, endRadius: rOuter * 0.7)
+                )
+            }
+        } else {
+            // Breathing volumetric surreal nebula cloud
+            let rNeb: CGFloat = 16.0 * zoomBoost * CGFloat(breath)
+            ctx.drawLayer { layer in
+                layer.addFilter(.blur(radius: 7))
+                let offset1 = CGPoint(x: p.x + CGFloat(cos(t * 0.35)) * 3.0, y: p.y + CGFloat(sin(t * 0.35)) * 2.5)
+                let offset2 = CGPoint(x: p.x - CGFloat(cos(t * 0.28)) * 3.0, y: p.y - CGFloat(sin(t * 0.28)) * 2.5)
+                let grad1 = Gradient(colors: [Color(red: 0.78, green: 0.32, blue: 0.85).opacity(0.42), Color(red: 0.32, green: 0.55, blue: 0.95).opacity(0.16), .clear])
+                let grad2 = Gradient(colors: [Color(red: 0.22, green: 0.82, blue: 0.92).opacity(0.35), .clear])
+                layer.fill(Path(ellipseIn: CGRect(x: offset1.x - rNeb, y: offset1.y - rNeb, width: rNeb * 2, height: rNeb * 2)),
+                           with: .radialGradient(grad1, center: offset1, startRadius: 1, endRadius: rNeb))
+                layer.fill(Path(ellipseIn: CGRect(x: offset2.x - rNeb * 0.85, y: offset2.y - rNeb * 0.85, width: rNeb * 1.7, height: rNeb * 1.7)),
+                           with: .radialGradient(grad2, center: offset2, startRadius: 1, endRadius: rNeb * 0.85))
+            }
+        }
+        ctx.draw(Text(dso.name).font(.system(size: 9.5, weight: .medium)).foregroundColor(Color(red: 0.82, green: 0.78, blue: 1.0).opacity(0.88)), at: CGPoint(x: p.x, y: p.y + 15 * zoomBoost * 0.7))
+    }
+
+    private func drawSurrealPlanet(ctx: GraphicsContext, body: SkyObjectInfo, p: CGPoint, t: TimeInterval) {
+        let zoomBoost: CGFloat = CGFloat(max(0.95, min(2.3, 68.0 / fovDeg)))
+        let isSun = body.name == "Sun"
+        let isMoon = body.name == "Moon"
+        let isSaturn = body.name == "Saturn"
+        let isJupiter = body.name == "Jupiter"
+        let isMars = body.name == "Mars"
+
+        let r: CGFloat = (isSun ? 13 : (isMoon ? 11.5 : (isJupiter ? 8.5 : (isSaturn ? 7.5 : 6.0)))) * zoomBoost
+        let haloR: CGFloat = r * 3.4
+
+        let baseColor: Color = isSun
+            ? Color(red: 1.0, green: 0.93, blue: 0.65)
+            : (isMoon ? Color(red: 0.90, green: 0.92, blue: 0.96)
+            : (isMars ? Color(red: 0.94, green: 0.48, blue: 0.30)
+            : (isSaturn ? Color(red: 0.95, green: 0.84, blue: 0.62)
+            : (isJupiter ? Color(red: 0.96, green: 0.86, blue: 0.70)
+            : Color(red: 0.95, green: 0.90, blue: 0.76)))))
+
+        // Ethereal outer atmospheric bloom halo
+        let haloGrad = Gradient(colors: [baseColor.opacity(0.52), baseColor.opacity(0.14), .clear])
+        ctx.fill(
+            Path(ellipseIn: CGRect(x: p.x - haloR, y: p.y - haloR, width: haloR * 2, height: haloR * 2)),
+            with: .radialGradient(haloGrad, center: p, startRadius: r * 0.45, endRadius: haloR)
+        )
+
+        // Saturn back rings (drawn behind sphere)
+        if isSaturn && showSurreal3D {
+            drawSaturnRings(ctx: ctx, p: p, r: r, t: t, frontHalf: false)
+        }
+
+        // 3D Lit Sphere with off-center specular highlight & shadow limb darkening
+        let sphereRect = CGRect(x: p.x - r, y: p.y - r, width: r * 2, height: r * 2)
+        let lightCenter = CGPoint(x: p.x - r * 0.34, y: p.y - r * 0.32)
+        let sphereGrad = Gradient(colors: [
+            Color.white.opacity(isSun ? 1.0 : 0.92),
+            baseColor,
+            baseColor.opacity(0.55),
+            Color.black.opacity(isSun ? 0.0 : 0.72)
+        ])
+        ctx.fill(
+            Path(ellipseIn: sphereRect),
+            with: .radialGradient(sphereGrad, center: lightCenter, startRadius: r * 0.05, endRadius: r * 1.45)
+        )
+
+        // Slowly rotating 3D cloud bands on Jupiter / lunar maria on Moon / dust sheen on Mars
+        if showSurreal3D && (isJupiter || isMoon || isMars) {
+            ctx.drawLayer { layer in
+                layer.clip(to: Path(ellipseIn: sphereRect))
+                if isJupiter {
+                    let drift = CGFloat((t * 2.2).truncatingRemainder(dividingBy: Double(r * 2.0))) - r
+                    for bandIdx in [-0.45, -0.15, 0.18, 0.48] {
+                        let by = p.y + CGFloat(bandIdx) * r
+                        let bRect = CGRect(x: p.x - r * 1.2, y: by - r * 0.10, width: r * 2.4, height: r * 0.18)
+                        let bandCol = bandIdx > 0 ? Color(red: 0.72, green: 0.42, blue: 0.24).opacity(0.42) : Color(red: 0.85, green: 0.64, blue: 0.42).opacity(0.34)
+                        layer.fill(Path(bRect), with: .color(bandCol))
+                    }
+                    // Slowly rotating Great Red Spot
+                    let spotRect = CGRect(x: p.x + drift - r * 0.26, y: p.y + r * 0.16, width: r * 0.52, height: r * 0.28)
+                    layer.fill(Path(ellipseIn: spotRect), with: .color(Color(red: 0.82, green: 0.34, blue: 0.22).opacity(0.55)))
+                } else if isMoon {
+                    let m1 = CGRect(x: p.x - r * 0.55, y: p.y - r * 0.42, width: r * 0.65, height: r * 0.55)
+                    let m2 = CGRect(x: p.x + r * 0.05, y: p.y - r * 0.15, width: r * 0.52, height: r * 0.60)
+                    layer.fill(Path(ellipseIn: m1), with: .color(Color.black.opacity(0.18)))
+                    layer.fill(Path(ellipseIn: m2), with: .color(Color.black.opacity(0.14)))
+                }
+            }
+        }
+
+        // Saturn front rings (drawn in front of sphere)
+        if isSaturn && showSurreal3D {
+            drawSaturnRings(ctx: ctx, p: p, r: r, t: t, frontHalf: true)
+        }
+
+        // Soft rim glow
+        ctx.stroke(Path(ellipseIn: sphereRect), with: .color(baseColor.opacity(0.45)), lineWidth: 0.8)
+
+        ctx.draw(
+            Text(body.name).font(.system(size: 11.5, weight: .medium)).foregroundColor(.white.opacity(0.94)),
+            at: CGPoint(x: p.x + r + (isSaturn ? 22 : 16), y: p.y)
+        )
+    }
+
+    private func drawSaturnRings(ctx: GraphicsContext, p: CGPoint, r: CGFloat, t: TimeInterval, frontHalf: Bool) {
+        let tilt = -0.34 + 0.04 * sin(t * 0.25)
+        ctx.drawLayer { layer in
+            layer.translateBy(x: p.x, y: p.y)
+            layer.rotate(by: .radians(tilt))
+            let startAng: Angle = frontHalf ? .degrees(0) : .degrees(180)
+            let endAng: Angle = frontHalf ? .degrees(180) : .degrees(360)
+            layer.scaleBy(x: 1.0, y: 0.36)
+            for (mul, lw, op) in [(1.55, 2.2, 0.52), (1.92, 2.8, 0.68), (2.25, 1.4, 0.36)] {
+                var ring = Path()
+                ring.addArc(center: .zero, radius: r * CGFloat(mul), startAngle: startAng, endAngle: endAng, clockwise: false)
+                layer.stroke(ring, with: .color(Color(red: 0.96, green: 0.88, blue: 0.72).opacity(op)), lineWidth: CGFloat(lw))
+            }
+        }
+    }
+
+    private func drawObjectsAndAudio(ctx: GraphicsContext, size: CGSize, eqToEnu: simd_float3x3, solarSystem: [SkyObjectInfo], t: TimeInterval) {
         if showDeepSky && fovDeg < 88 {
             for dso in SkyLoreCatalog.deepSkyObjects {
                 let enu = eqToEnu * dso.eqVec
                 if !seeThroughGround && enu.z < -0.02 { continue }
                 if let p = project(enu: enu, size: size) {
-                    let glowR: CGFloat = 10
-                    let grad = Gradient(colors: [Color.purple.opacity(0.35), Color.blue.opacity(0.12), .clear])
-                    ctx.fill(
-                        Path(ellipseIn: CGRect(x: p.x - glowR, y: p.y - glowR, width: glowR * 2, height: glowR * 2)),
-                        with: .radialGradient(grad, center: p, startRadius: 1, endRadius: glowR)
-                    )
-                    ctx.stroke(Path(ellipseIn: CGRect(x: p.x - 5, y: p.y - 3.5, width: 10, height: 7)), with: .color(Color(red: 0.72, green: 0.62, blue: 1.0).opacity(0.7)), lineWidth: 0.9)
-                    ctx.draw(Text(dso.name).font(.system(size: 9.5, weight: .medium)).foregroundColor(Color(red: 0.78, green: 0.72, blue: 1.0).opacity(0.85)), at: CGPoint(x: p.x, y: p.y + 11))
+                    drawSurrealDeepSky(ctx: ctx, dso: dso, p: p, t: t)
                 }
             }
         }
@@ -423,7 +773,7 @@ struct SkyGuideView: View {
                 let enu = eqToEnu * st.eqVec
                 if !seeThroughGround && enu.z < -0.02 { continue }
                 if let p = project(enu: enu, size: size) {
-                    ctx.draw(Text(st.name).font(.system(size: 10.5, weight: .regular)).foregroundColor(.white.opacity(0.78)), at: CGPoint(x: p.x + 10, y: p.y - 6))
+                    ctx.draw(Text(st.name).font(.system(size: 10.5, weight: .regular)).foregroundColor(.white.opacity(0.80)), at: CGPoint(x: p.x + 11, y: p.y - 6))
                 }
             }
         }
@@ -432,16 +782,7 @@ struct SkyGuideView: View {
             let enu = eqToEnu * body.eqVec
             if !seeThroughGround && enu.z < -0.02 { continue }
             if let p = project(enu: enu, size: size) {
-                let r: CGFloat = body.name == "Sun" ? 10 : (body.name == "Moon" ? 9 : 4.5)
-                let haloR: CGFloat = r * 3.4
-                let col: Color = body.name == "Sun" ? .yellow : (body.name == "Mars" ? Color(red: 1.0, green: 0.52, blue: 0.35) : (body.name == "Moon" ? Color(white: 0.92) : Color(red: 1.0, green: 0.88, blue: 0.55)))
-                let grad = Gradient(colors: [col.opacity(0.55), col.opacity(0.14), .clear])
-                ctx.fill(
-                    Path(ellipseIn: CGRect(x: p.x - haloR, y: p.y - haloR, width: haloR * 2, height: haloR * 2)),
-                    with: .radialGradient(grad, center: p, startRadius: r * 0.4, endRadius: haloR)
-                )
-                ctx.fill(Path(ellipseIn: CGRect(x: p.x - r, y: p.y - r, width: r * 2, height: r * 2)), with: .color(col))
-                ctx.draw(Text(body.name).font(.system(size: 11.5, weight: .medium)).foregroundColor(.white.opacity(0.92)), at: CGPoint(x: p.x + r + 18, y: p.y))
+                drawSurrealPlanet(ctx: ctx, body: body, p: p, t: t)
             }
         }
 
@@ -455,7 +796,7 @@ struct SkyGuideView: View {
             if !seeThroughGround && enu.z < -0.02 { continue }
             if let p = project(enu: enu, size: size) {
                 let d = hypot(p.x - center.x, p.y - center.y)
-                if d < 26, (nearest == nil || d < nearest!.2) {
+                if d < 28, (nearest == nil || d < nearest!.2) {
                     nearest = (obj, isDso, d)
                 }
             }
@@ -488,7 +829,7 @@ struct SkyGuideView: View {
                 }
             }
             .navigationTitle("Find Star, Planet or Nebula")
-            .searchable(text: $searchQuery, prompt: "Sirius, Orion, Mars, Andromeda…")
+            .searchable(text: $searchQuery, prompt: "Sirius, Orion, Saturn, Andromeda…")
             .toolbar { ToolbarItem(placement: .cancellationAction) { Button("Close") { showSearch = false } } }
         }
     }
@@ -521,6 +862,39 @@ struct SkyGuideView: View {
                     }
                 }
 
+                Section(header: Text("AR & Surreal Experience")) {
+                    Toggle(isOn: $arMode) {
+                        VStack(alignment: .leading) {
+                            Text("Live Camera AR")
+                            Text("Overlay stars & 3D cosmos on the real sky").font(.caption).foregroundColor(.secondary)
+                        }
+                    }
+                    if arMode {
+                        VStack(alignment: .leading, spacing: 4) {
+                            Text("Camera Blend (\(Int(arCameraOpacity * 100))%)").font(.caption).foregroundColor(.secondary)
+                            Slider(value: $arCameraOpacity, in: 0.25...1.0)
+                        }
+                    }
+                    Toggle(isOn: $showOutdoorLandscape) {
+                        VStack(alignment: .leading) {
+                            Text("Outdoor Horizon Landscape")
+                            Text("360° moonlit meadow, pine trees & fireflies indoors").font(.caption).foregroundColor(.secondary)
+                        }
+                    }
+                    Toggle(isOn: $showSurreal3D) {
+                        VStack(alignment: .leading) {
+                            Text("Animated 3D Visuals")
+                            Text("Rotating 3D planets, rings, galaxies & starlight").font(.caption).foregroundColor(.secondary)
+                        }
+                    }
+                    Toggle(isOn: $showMeteors) {
+                        VStack(alignment: .leading) {
+                            Text("Shooting Stars")
+                            Text("Occasional high-altitude meteors").font(.caption).foregroundColor(.secondary)
+                        }
+                    }
+                }
+
                 Section(header: Text("Sky Layers")) {
                     Toggle(isOn: $showConstellations) {
                         VStack(alignment: .leading) {
@@ -543,7 +917,7 @@ struct SkyGuideView: View {
                     Toggle(isOn: $showDeepSky) {
                         VStack(alignment: .leading) {
                             Text("Deep Sky Objects")
-                            Text("Galaxies, nebulae & clusters").font(.caption).foregroundColor(.secondary)
+                            Text("Swirling galaxies & volumetric nebulae").font(.caption).foregroundColor(.secondary)
                         }
                     }
                     Toggle(isOn: $showAtmosphere) {
@@ -580,14 +954,25 @@ struct SkyGuideView: View {
     var body: some View {
         GeometryReader { geo in
             ZStack {
+                // 0. Live Rear Camera AR Passthrough (active only when AR is ON)
+                if arMode {
+                    Color.black.ignoresSafeArea()
+                    ARCameraView(isActive: arMode)
+                        .opacity(arCameraOpacity)
+                        .ignoresSafeArea()
+                }
+
+                // 1. 60fps Metal 2.43M-Star GPU Sky (transparent over camera in AR Mode)
                 MetalSkyView(
                     tracker: tracker,
                     fovDeg: $fovDeg,
                     seeThroughGround: $seeThroughGround,
+                    arMode: $arMode,
                     loadedStarCount: $starCount
                 )
                 .ignoresSafeArea()
 
+                // 2. Surreal 3D Animated Overlay
                 TimelineView(.animation(minimumInterval: 1.0 / 30.0)) { timeline in
                     let t = timeline.date.timeIntervalSinceReferenceDate
                     Canvas { ctx, size in
@@ -595,13 +980,15 @@ struct SkyGuideView: View {
                         let solarSystem = SkyLoreCatalog.liveSolarSystem()
                         drawSoftBands(ctx: ctx, size: size, eqToEnu: eqToEnu, solarSystem: solarSystem, t: t)
                         drawGridAndHorizon(ctx: ctx, size: size)
-                        drawConstellations(ctx: ctx, size: size, eqToEnu: eqToEnu)
-                        drawObjectsAndAudio(ctx: ctx, size: size, eqToEnu: eqToEnu, solarSystem: solarSystem)
+                        drawConstellations(ctx: ctx, size: size, eqToEnu: eqToEnu, t: t)
+                        drawObjectsAndAudio(ctx: ctx, size: size, eqToEnu: eqToEnu, solarSystem: solarSystem, t: t)
+                        drawOutdoorLandscape(ctx: ctx, size: size, t: t)
                     }
                     .ignoresSafeArea()
                     .allowsHitTesting(false)
                 }
 
+                // 3. Touch-Locked Gesture Layer
                 Color.clear
                     .contentShape(Rectangle())
                     .onTapGesture { pt in handleTap(at: pt, in: geo.size) }
@@ -630,20 +1017,20 @@ struct SkyGuideView: View {
                             }
                     )
 
+                // 4. Clean Floating Glass HUD
                 VStack {
-                    // Top floating glass bar matching web aesthetic
                     HStack(spacing: 10) {
                         HStack(spacing: 9) {
                             Circle()
-                                .fill(tracker.usingLiveGPS ? Color.green : Color.cyan)
+                                .fill(arMode ? Color.cyan : (tracker.usingLiveGPS ? Color.green : Color.cyan))
                                 .frame(width: 8, height: 8)
                             VStack(alignment: .leading, spacing: 1) {
-                                Text(formatClock(Date()))
+                                Text(arMode ? "AR · \(formatClock(Date()))" : formatClock(Date()))
                                     .font(.system(size: 13, weight: .bold))
                                     .foregroundColor(.white)
                                 Text(String(format: "GPS (%.2f°, %.2f°) · %.2fM★", tracker.latitude, tracker.longitude, Double(starCount) / 1_000_000.0))
                                     .font(.system(size: 10.5))
-                                    .foregroundColor(.white.opacity(0.75))
+                                    .foregroundColor(.white.opacity(0.78))
                                     .lineLimit(1)
                             }
                         }
@@ -702,38 +1089,46 @@ struct SkyGuideView: View {
                         .transition(.move(edge: .bottom).combined(with: .opacity))
                     }
 
-                    // Sleek bottom glass pill dock
-                    HStack(spacing: 18) {
+                    // Bottom Glass Pill Dock (Compass | AR Camera | Ambient Audio | Night | Eye)
+                    HStack(spacing: 16) {
                         Button(action: { tracker.toggleCompassTracking() }) {
-                            HStack(spacing: 6) {
+                            HStack(spacing: 5) {
                                 Image(systemName: tracker.compassTracking ? "safari" : "hand.draw")
                                 Text(tracker.compassTracking ? "Compass" : "Drag")
-                                    .font(.system(size: 13.5, weight: .semibold))
+                                    .font(.system(size: 13, weight: .semibold))
                             }
                             .foregroundColor(tracker.compassTracking ? .white : .white.opacity(0.75))
                         }
 
                         Divider().frame(height: 18).background(.white.opacity(0.25))
 
+                        Button(action: { toggleARMode() }) {
+                            HStack(spacing: 4) {
+                                Image(systemName: "camera.viewfinder")
+                                Text("AR").font(.system(size: 12.5, weight: .bold))
+                            }
+                            .foregroundColor(arMode ? .cyan : .white.opacity(0.82))
+                        }
+
                         Button(action: { audio.toggle() }) {
                             Image(systemName: audio.isPlaying ? "music.note" : "speaker.slash")
-                                .font(.system(size: 16))
+                                .font(.system(size: 15.5))
                                 .foregroundColor(audio.isPlaying ? .cyan : .white.opacity(0.8))
                         }
 
                         Button(action: { nightVision.toggle() }) {
                             Image(systemName: "moon.fill")
-                                .font(.system(size: 15))
+                                .font(.system(size: 14.5))
                                 .foregroundColor(nightVision ? .red : .white.opacity(0.8))
                         }
 
                         Button(action: { seeThroughGround.toggle() }) {
                             Image(systemName: seeThroughGround ? "eye" : "eye.slash")
-                                .font(.system(size: 16))
+                                .font(.system(size: 15.5))
                                 .foregroundColor(seeThroughGround ? .white : .white.opacity(0.55))
                         }
                     }
-                    .padding(.horizontal, 22)
+                    .padding(.horizontal, 20)
                     .padding(.vertical, 13)
                     .background(.ultraThinMaterial, in: Capsule())
                     .overlay(Capsule().stroke(.white.opacity(0.18), lineWidth: 0.9))
