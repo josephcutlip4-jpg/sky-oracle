@@ -6,7 +6,7 @@ workflows:
     environment:
       xcode: latest
     scripts:
-      - name: Pack Star Catalog (Tycho-2 2.54M stars)
+      - name: Pack Star Catalog (HYG 119k / Hipparcos)
         script: |
           python3 scripts/build_tycho2_catalog.py --catalog tycho2
       - name: Install XcodeGen & Generate Project
@@ -15,11 +15,12 @@ workflows:
           xcodegen generate
       - name: Build Unsigned iOS App
         script: |
+          xcodebuild -downloadComponent MetalToolchain
           xcodebuild -project SkyGuide.xcodeproj \
             -scheme SkyGuide \
             -configuration Release \
             -sdk iphoneos \
-            CODE_SIGNING_IDENTITY="" \
+            CODE_SIGN_IDENTITY="" \
             CODE_SIGNING_REQUIRED=NO \
             CODE_SIGNING_ALLOWED=NO \
             -derivedDataPath build
