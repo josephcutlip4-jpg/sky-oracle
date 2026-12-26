@@ -1,0 +1,52 @@
+name: Build SkyGuide iOS IPA
+
+on:
+  workflow_dispatch:
+    inputs:
+      catalog:
+        description: "Star catalog size to bundle inside the iPhone app"
+        required: true
+        default: "tycho2"
+        type: choice
+        options:
+          - tycho2
+          - hyg
+
+jobs:
+  build:
+    runs-on: macos-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Pack Star Catalog (${{ github.event.inputs.catalog || 'tycho2' }})
+        run: |
+          python3 scripts/build_tycho2_catalog.py --catalog "${{ github.event.inputs.catalog || 'tycho2' }}"
+
+      - name: Install XcodeGen & Generate Project
+        run: |
+          brew install xcodegen
+          xcodegen generate
+
+      - name: Build Unsigned iOS App
+        run: |
+          xcodebuild -project SkyGuide.xcodeproj \
+            -scheme SkyGuide \
+            -configuration Release \
+            -sdk iphoneos \
+            CODE_SIGN_IDENTITY="" \
+            CODE_SIGNING_REQUIRED=NO \
+            CODE_SIGNING_ALLOWED=NO \
+            -derivedDataPath build
+
+      - name: Package SkyGuide.ipa
+        run: |
+          mkdir -p Payload
+          cp -r build/Build/Products/Release-iphoneos/SkyGuide.app Payload/
+          zip -r SkyGuide.ipa Payload
+
+      - name: Upload SkyGuide.ipa Artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: SkyGuide-IPA
+          path: SkyGuide.ipa
