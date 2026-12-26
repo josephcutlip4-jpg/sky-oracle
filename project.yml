@@ -14,6 +14,7 @@ targets:
       path: SkyGuide/Info.plist
       properties:
         CFBundleDisplayName: Sky Guide
+        NSCameraUsageDescription: Used to overlay live AR stars, constellations, and animated 3D celestial visuals onto the real night sky.
         NSLocationWhenInUseUsageDescription: Used to compute your live sky horizon, local sidereal time, and true-north star alignment.
         NSMotionUsageDescription: Used for 60Hz CoreMotion true-north stargazing tracking.
         UIStatusBarHidden: true
