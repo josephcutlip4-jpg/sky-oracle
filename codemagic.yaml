@@ -1,0 +1,32 @@
+workflows:
+  skyguide-ios-ipa:
+    name: Build SkyGuide iOS IPA
+    instance_type: mac_mini_m2
+    max_build_duration: 20
+    environment:
+      xcode: latest
+    scripts:
+      - name: Pack Star Catalog (Tycho-2 2.54M stars)
+        script: |
+          python3 scripts/build_tycho2_catalog.py --catalog tycho2
+      - name: Install XcodeGen & Generate Project
+        script: |
+          brew install xcodegen
+          xcodegen generate
+      - name: Build Unsigned iOS App
+        script: |
+          xcodebuild -project SkyGuide.xcodeproj \
+            -scheme SkyGuide \
+            -configuration Release \
+            -sdk iphoneos \
+            CODE_SIGNING_IDENTITY="" \
+            CODE_SIGNING_REQUIRED=NO \
+            CODE_SIGNING_ALLOWED=NO \
+            -derivedDataPath build
+      - name: Package SkyGuide.ipa
+        script: |
+          mkdir -p Payload
+          cp -r build/Build/Products/Release-iphoneos/SkyGuide.app Payload/
+          zip -r SkyGuide.ipa Payload
+    artifacts:
+      - SkyGuide.ipa
