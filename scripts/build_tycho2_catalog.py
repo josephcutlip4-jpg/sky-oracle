@@ -2,6 +2,7 @@
 import argparse
 import csv
 import gzip
+import json
 import math
 import os
 import re
@@ -10,13 +11,14 @@ import struct
 import subprocess
 import urllib.request
 
-OUT_PATH = os.path.join(
+RES_DIR = os.path.join(
     os.path.dirname(os.path.abspath(__file__)),
     "..",
     "SkyGuide",
     "Resources",
-    "tycho2_stars.bin",
 )
+OUT_PATH = os.path.join(RES_DIR, "tycho2_stars.bin")
+CONST_PATH = os.path.join(RES_DIR, "constellations_88.json")
 DEG = math.pi / 180.0
 MIN_STARS = 2_000_000
 
@@ -84,7 +86,7 @@ def build_athyg():
     if os.path.exists(repo_dir):
         shutil.rmtree(repo_dir)
 
-    print("Cloning AT-HYG (2.55M Tycho-2 + Hipparcos + Gaia stars) from Codeberg...")
+    print("Cloning AT-HYG (2.43M+ Tycho-2 + Hipparcos + Gaia stars) from Codeberg...")
     subprocess.run(
         ["git", "clone", "--depth", "1", "https://codeberg.org/astronexus/athyg.git", repo_dir],
         check=True,
@@ -161,16 +163,67 @@ def build_vizier_tycho2():
     return count
 
 
+def pack_all_88_constellations():
+    base = "https://cdn.jsdelivr.net/npm/d3-celestial@0.7.35/data/"
+    try:
+        req_l = urllib.request.Request(base + "constellations.lines.json", headers={"User-Agent": "Mozilla/5.0"})
+        req_c = urllib.request.Request(base + "constellations.json", headers={"User-Agent": "Mozilla/5.0"})
+        with urllib.request.urlopen(req_l, timeout=30) as rl:
+            lines_j = json.loads(rl.read().decode("utf-8"))
+        with urllib.request.urlopen(req_c, timeout=30) as rc:
+            labels_j = json.loads(rc.read().decode("utf-8"))
+
+        label_map = {}
+        for feat in labels_j.get("features", []):
+            cid = str(feat.get("id", ""))
+            props = feat.get("properties") or {}
+            coords = (feat.get("geometry") or {}).get("coordinates") or [0.0, 0.0]
+            label_map[cid] = {
+                "name": props.get("name") or cid,
+                "ra": ((float(coords[0]) % 360.0) + 360.0) % 360.0,
+                "dec": float(coords[1]),
+            }
+
+        out_list = []
+        for feat in lines_j.get("features", []):
+            cid = str(feat.get("id", ""))
+            meta = label_map.get(cid, {"name": cid, "ra": 0.0, "dec": 0.0})
+            raw_lines = (feat.get("geometry") or {}).get("coordinates") or []
+            polylines = []
+            for seg in raw_lines:
+                pts = []
+                for pt in seg:
+                    ra = ((float(pt[0]) % 360.0) + 360.0) % 360.0
+                    dec = float(pt[1])
+                    pts.append([round(ra, 4), round(dec, 4)])
+                if len(pts) >= 2:
+                    polylines.append(pts)
+            out_list.append({
+                "id": cid,
+                "name": meta["name"],
+                "ra": round(meta["ra"], 4),
+                "dec": round(meta["dec"], 4),
+                "lines": polylines,
+            })
+
+        with open(CONST_PATH, "w", encoding="utf-8") as f:
+            json.dump(out_list, f, separators=(",", ":"))
+        print(f"Packed {len(out_list)} IAU constellations into {CONST_PATH} ({os.path.getsize(CONST_PATH)/1e3:.1f} KB)")
+    except Exception as e:
+        print(f"Warning: could not fetch 88 constellations ({e}); app will use built-in fallback.")
+
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--catalog", default="tycho2")
     ap.parse_args()
-    os.makedirs(os.path.dirname(OUT_PATH), exist_ok=True)
+    os.makedirs(RES_DIR, exist_ok=True)
     try:
         build_athyg()
     except Exception as e:
         print(f"AT-HYG fetch failed ({e}); trying Harvard VizieR Tycho-2 mirror...")
         build_vizier_tycho2()
+    pack_all_88_constellations()
 
 
 if __name__ == "__main__":
