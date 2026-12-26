@@ -12,6 +12,12 @@ targets:
       - path: Assets.xcassets
     info:
       path: SkyGuide/Info.plist
+      properties:
+        CFBundleDisplayName: Sky Guide
+        NSLocationWhenInUseUsageDescription: Used to compute your live sky horizon, local sidereal time, and true-north star alignment.
+        NSMotionUsageDescription: Used for 60Hz CoreMotion true-north stargazing tracking.
+        UIStatusBarHidden: true
+        UILaunchScreen: {}
     settings:
       base:
         PRODUCT_BUNDLE_IDENTIFIER: com.michaelhihn.skyguide
