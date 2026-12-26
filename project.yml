@@ -9,11 +9,13 @@ targets:
     platform: iOS
     sources:
       - path: SkyGuide
+      - path: Assets.xcassets
     info:
       path: SkyGuide/Info.plist
     settings:
       base:
         PRODUCT_BUNDLE_IDENTIFIER: com.michaelhihn.skyguide
         SWIFT_VERSION: 5.0
+        ASSETCATALOG_COMPILER_APPICON_NAME: AppIcon
         CODE_SIGNING_ALLOWED: NO
         CODE_SIGNING_REQUIRED: NO
