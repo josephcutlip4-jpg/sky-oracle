@@ -9,8 +9,8 @@ def pack_star(ra_deg, dec_deg, mag, bv):
     return struct.pack('<5f', math.cos(d)*math.cos(r), math.cos(d)*math.sin(r), math.sin(d), mag, bv)
 
 def build_hyg():
-    url = 'https://raw.githubusercontent.com/astronexus/HYG-Database/master/hyg/CURRENT/hygdata_v41.csv.gz'
-    tmp = '/tmp/hygdata_v41.csv.gz'
+    url = 'https://www.astronexus.com/downloads/catalogs/hygdata_v42.csv.gz'
+    tmp = '/tmp/hygdata_v42.csv.gz'
     urllib.request.urlretrieve(url, tmp)
     count = 0
     with gzip.open(tmp, 'rt', encoding='utf-8') as f, open(OUT_PATH, 'wb') as out:
@@ -26,7 +26,7 @@ def build_hyg():
     print(f'Packed {count:,} HYG stars ({os.path.getsize(OUT_PATH)/1e6:.1f} MB)')
 
 def build_tycho2():
-    base = 'https://cdsarc.cds.unistra.fr/ftp/I/259/'
+    base = 'https://cdsarc.cds.unistra.fr/ftp/cats/I/259/'
     count = 0
     with open(OUT_PATH, 'wb') as out:
         for idx in range(20):
