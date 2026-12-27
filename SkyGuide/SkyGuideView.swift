@@ -71,6 +71,13 @@ struct SkyGuideView: View {
     @State private var arZoomFactor: CGFloat = 1.0
     @State private var baseArZoom: CGFloat = 1.0
     @State private var dragStartAzOffset: Double? = nil
+    @State private var dragStartElOffset: Double? = nil
+    @State private var autoOpticalLock: Bool = true
+    @State private var opticalLockActive: Bool = false
+    @State private var hasEverLocked: Bool = false
+    @State private var lockedAnchorName: String = "Moon"
+    @State private var tapSnapMode: Bool = false
+    @State private var lastDetectedScreenPt: CGPoint? = nil
     @State private var showSurreal3D: Bool = true
     @State private var showMeteors: Bool = true
     @State private var showOutdoorLandscape: Bool = true
@@ -224,6 +231,85 @@ struct SkyGuideView: View {
         fovDeg = 42.0; baseFov = 42.0
         selectedObject = obj
         showSearch = false
+    }
+
+    /// Picks the Sun during daytime (alt > 5°), otherwise the Moon at night/twilight (alt > 4°)
+    private func activeOpticalAnchor() -> (name: String, isSun: Bool, enu: SIMD3<Float>, altDeg: Double)? {
+        let eqToEnu = SkyLoreCatalog.eqToEnuMatrix(latDeg: tracker.latitude, lonDeg: tracker.longitude)
+        let solarSystem = SkyLoreCatalog.liveSolarSystem()
+        if let sun = solarSystem.first(where: { $0.name == "Sun" }) {
+            let enu = eqToEnu * sun.eqVec
+            let alt = asin(max(-1.0, min(1.0, Double(enu.z)))) * 180.0 / Double.pi
+            if alt > 5.0 {
+                return ("Sun", true, enu, alt)
+            }
+        }
+        if let moon = solarSystem.first(where: { $0.name == "Moon" }) {
+            let enu = eqToEnu * moon.eqVec
+            let alt = asin(max(-1.0, min(1.0, Double(enu.z)))) * 180.0 / Double.pi
+            if alt > 4.0 {
+                return ("Moon", false, enu, alt)
+            }
+        }
+        return nil
+    }
+
+    private func handleOpticalDetection(detectedPt: CGPoint?, confidence: Double, viewSize: CGSize) {
+        guard arMode, tracker.compassTracking, autoOpticalLock else {
+            opticalLockActive = false
+            return
+        }
+        // Pause optical updates while phone is rotating fast so motion blur never throws off the lock
+        guard tracker.angularSpeedDegPerSec < 36.0 else { return }
+
+        guard let pt = detectedPt, confidence >= 0.25,
+              let anchor = activeOpticalAnchor(),
+              let expectedPt = project(enu: anchor.enu, size: viewSize) else {
+            opticalLockActive = false
+            lastDetectedScreenPt = nil
+            return
+        }
+
+        let degPerPt = Double(fovDeg) / Double(max(320.0, min(viewSize.width, viewSize.height)))
+        let errAzDeg = Double(pt.x - expectedPt.x) * degPerPt
+        let errElDeg = Double(expectedPt.y - pt.y) * degPerPt
+
+        // Sanity gate: reject wild outliers (> 24°) so porch lights/clouds never hijack the sky
+        if hypot(errAzDeg, errElDeg) > 24.0 {
+            opticalLockActive = false
+            return
+        }
+
+        lockedAnchorName = anchor.name
+        opticalLockActive = true
+        hasEverLocked = true
+        lastDetectedScreenPt = pt
+
+        // Deadband (< 0.18°) prevents micro-jitter once locked; smooth 22% Kalman blend converges fast
+        if abs(errAzDeg) > 0.18 {
+            let nextAz = tracker.manualAzOffsetDeg - errAzDeg * 0.22
+            tracker.manualAzOffsetDeg = max(-35.0, min(35.0, nextAz))
+        }
+        if abs(errElDeg) > 0.18 {
+            let nextEl = tracker.manualElOffsetDeg - errElDeg * 0.22
+            tracker.manualElOffsetDeg = max(-18.0, min(18.0, nextEl))
+        }
+    }
+
+    private func snapAnchorToTap(at tapPt: CGPoint, in viewSize: CGSize) {
+        guard let anchor = activeOpticalAnchor(),
+              let expectedPt = project(enu: anchor.enu, size: viewSize) else {
+            tapSnapMode = false
+            return
+        }
+        let degPerPt = Double(fovDeg) / Double(max(320.0, min(viewSize.width, viewSize.height)))
+        let errAzDeg = Double(tapPt.x - expectedPt.x) * degPerPt
+        let errElDeg = Double(expectedPt.y - tapPt.y) * degPerPt
+        tracker.manualAzOffsetDeg = max(-45.0, min(45.0, tracker.manualAzOffsetDeg - errAzDeg))
+        tracker.manualElOffsetDeg = max(-22.0, min(22.0, tracker.manualElOffsetDeg - errElDeg))
+        lockedAnchorName = anchor.name
+        hasEverLocked = true
+        tapSnapMode = false
     }
 
     private func toggleARMode() {
@@ -1501,6 +1587,12 @@ struct SkyGuideView: View {
                         }
                     }
                     if arMode {
+                        Toggle(isOn: $autoOpticalLock) {
+                            VStack(alignment: .leading) {
+                                Text("Auto-Lock to Moon / Sun")
+                                Text("Locks onto Sun by day & Moon by night; gyro holds when hidden").font(.caption).foregroundColor(.secondary)
+                            }
+                        }
                         VStack(alignment: .leading, spacing: 4) {
                             Text("Camera Blend (\(Int(arCameraOpacity * 100))%)").font(.caption).foregroundColor(.secondary)
                             Slider(value: $arCameraOpacity, in: 0.25...1.0)
@@ -1581,25 +1673,94 @@ struct SkyGuideView: View {
         .preferredColorScheme(.dark)
     }
 
+    @ViewBuilder
+    private func arCameraLayer(size: CGSize) -> some View {
+        let anchor = activeOpticalAnchor()
+        let expectedPt: CGPoint? = anchor.flatMap { project(enu: $0.enu, size: size) }
+        let gatePts: CGFloat = opticalLockActive ? (size.width * 0.14) : (size.width * 0.24)
+        ZStack {
+            Color.black.ignoresSafeArea()
+            ARCameraView(
+                isActive: arMode,
+                zoomFactor: arZoomFactor,
+                opticalTrackingEnabled: autoOpticalLock && tracker.compassTracking && (expectedPt != nil),
+                expectedAnchorScreenPt: expectedPt,
+                gateRadiusPts: gatePts,
+                isSunTarget: anchor?.isSun ?? false,
+                onOpticalFovDetected: { detectedFov in
+                    arBaseFov = detectedFov
+                    if arMode {
+                        fovDeg = detectedFov / Float(arZoomFactor)
+                        baseFov = fovDeg
+                    }
+                },
+                onAnchorDetected: { pt, conf in
+                    handleOpticalDetection(detectedPt: pt, confidence: conf, viewSize: size)
+                }
+            )
+            .opacity(arCameraOpacity)
+            .ignoresSafeArea()
+        }
+    }
+
+    private var arOpticalStatusBar: some View {
+        let anchor = activeOpticalAnchor()
+        let targetName = anchor?.name ?? lockedAnchorName
+        let statusText: String = {
+            if tapSnapMode { return "Tap the real \(targetName) on screen" }
+            if opticalLockActive { return "Locked to \(targetName)" }
+            if hasEverLocked { return "\(targetName) Locked (Gyro Hold)" }
+            if anchor != nil { return "Point at \(targetName) to Auto-Lock" }
+            return "Gyro True North"
+        }()
+        let dotColor: Color = opticalLockActive ? .green : (hasEverLocked ? .cyan : .orange)
+        let hasOffset = abs(tracker.manualAzOffsetDeg) > 0.25 || abs(tracker.manualElOffsetDeg) > 0.25
+
+        return HStack(spacing: 8) {
+            HStack(spacing: 5) {
+                Circle().fill(dotColor).frame(width: 7, height: 7)
+                Text(statusText)
+                    .font(.system(size: 11, weight: .semibold))
+                    .foregroundColor(.white)
+            }
+            .padding(.horizontal, 11)
+            .padding(.vertical, 6)
+            .background(.ultraThinMaterial, in: Capsule())
+
+            if anchor != nil {
+                Button(action: { tapSnapMode.toggle() }) {
+                    Text(tapSnapMode ? "Cancel" : "Tap \(targetName)")
+                        .font(.system(size: 11, weight: .bold))
+                        .foregroundColor(tapSnapMode ? .yellow : .cyan)
+                        .padding(.horizontal, 10)
+                        .padding(.vertical, 6)
+                        .background(.ultraThinMaterial, in: Capsule())
+                }
+            }
+
+            if hasOffset {
+                Button(action: {
+                    tracker.resetOpticalOffsets()
+                    hasEverLocked = false
+                    opticalLockActive = false
+                }) {
+                    Image(systemName: "arrow.counterclockwise")
+                        .font(.system(size: 11, weight: .bold))
+                        .foregroundColor(.white.opacity(0.85))
+                        .padding(6)
+                        .background(.ultraThinMaterial, in: Circle())
+                }
+            }
+        }
+        .padding(.top, 6)
+    }
+
     var body: some View {
         GeometryReader { geo in
             ZStack {
                 // 0. Live Rear Camera AR OR Real-Time Day/Twilight/Night Sky Dome
                 if arMode {
-                    Color.black.ignoresSafeArea()
-                    ARCameraView(
-                        isActive: arMode,
-                        zoomFactor: arZoomFactor,
-                        onOpticalFovDetected: { detectedFov in
-                            arBaseFov = detectedFov
-                            if arMode {
-                                fovDeg = detectedFov / Float(arZoomFactor)
-                                baseFov = fovDeg
-                            }
-                        }
-                    )
-                    .opacity(arCameraOpacity)
-                    .ignoresSafeArea()
+                    arCameraLayer(size: geo.size)
                 } else {
                     skyDomeGradient(daylight: showAtmosphere ? effectiveDaylightFactor() : 0.0)
                         .ignoresSafeArea()
@@ -1637,7 +1798,13 @@ struct SkyGuideView: View {
                 // 3. Touch-Locked Gesture Layer
                 Color.clear
                     .contentShape(Rectangle())
-                    .onTapGesture { pt in handleTap(at: pt, in: geo.size) }
+                    .onTapGesture { pt in
+                        if tapSnapMode && arMode {
+                            snapAnchorToTap(at: pt, in: geo.size)
+                        } else {
+                            handleTap(at: pt, in: geo.size)
+                        }
+                    }
                     .gesture(
                         MagnificationGesture()
                             .onChanged { val in
@@ -1664,10 +1831,13 @@ struct SkyGuideView: View {
                                 if arMode && tracker.compassTracking {
                                     if dragStartAzOffset == nil {
                                         dragStartAzOffset = tracker.manualAzOffsetDeg
+                                        dragStartElOffset = tracker.manualElOffsetDeg
                                     }
                                     let degPerPt = Double(fovDeg) / max(320.0, Double(geo.size.width))
-                                    let nextOffset = (dragStartAzOffset ?? 0.0) - Double(val.translation.width) * degPerPt * 0.65
-                                    tracker.manualAzOffsetDeg = max(-25.0, min(25.0, nextOffset))
+                                    let nextAz = (dragStartAzOffset ?? 0.0) - Double(val.translation.width) * degPerPt * 0.65
+                                    let nextEl = (dragStartElOffset ?? 0.0) + Double(val.translation.height) * degPerPt * 0.65
+                                    tracker.manualAzOffsetDeg = max(-40.0, min(40.0, nextAz))
+                                    tracker.manualElOffsetDeg = max(-20.0, min(20.0, nextEl))
                                     return
                                 }
                                 guard !tracker.compassTracking else { return }
@@ -1685,6 +1855,7 @@ struct SkyGuideView: View {
                                 dragStartAz = nil
                                 dragStartEl = nil
                                 dragStartAzOffset = nil
+                                dragStartElOffset = nil
                             }
                     )
 
@@ -1733,20 +1904,8 @@ struct SkyGuideView: View {
                     .padding(.horizontal, 14)
                     .padding(.top, 10)
 
-                    if arMode && abs(tracker.manualAzOffsetDeg) > 0.25 {
-                        Button(action: { tracker.manualAzOffsetDeg = 0.0 }) {
-                            HStack(spacing: 6) {
-                                Image(systemName: "scope")
-                                    .font(.system(size: 11))
-                                Text(String(format: "AR Align %+.1f° · Tap to Reset", tracker.manualAzOffsetDeg))
-                                    .font(.system(size: 11, weight: .semibold))
-                            }
-                            .foregroundColor(.cyan)
-                            .padding(.horizontal, 11)
-                            .padding(.vertical, 5)
-                            .background(.ultraThinMaterial, in: Capsule())
-                        }
-                        .padding(.top, 4)
+                    if arMode {
+                        arOpticalStatusBar
                     }
 
                     Spacer()

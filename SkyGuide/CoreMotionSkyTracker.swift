@@ -1,55 +1,68 @@
 import Foundation
 import CoreMotion
 import CoreLocation
-import QuartzCore
 import simd
 
 final class CoreMotionSkyTracker: NSObject, ObservableObject, CLLocationManagerDelegate {
     private let motion = CMMotionManager()
     private let location = CLLocationManager()
-    private var lastHudPublish: TimeInterval = 0
-    private var hasMotionSeed: Bool = false
 
     @Published var latitude: Double = 41.4756
     @Published var longitude: Double = -81.8393
     @Published var azimuthDeg: Double = 180.0
     @Published var elevationDeg: Double = 32.0
     @Published var compassTracking: Bool = true
-    @Published var referenceFrameLabel: String = "True North (CoreMotion)"
-    @Published var locationStatusLabel: String = "Locating GPS..."
-    @Published var usingLiveGPS: Bool = true
+    @Published var usingLiveGPS: Bool = false
+    @Published var locationStatusLabel: String = "Default (OH)"
+    @Published var referenceFrameLabel: String = "CoreMotion True North"
+
+    // 2-axis optical-inertial calibration offsets (locked to Moon at night / Sun by day)
     @Published var manualAzOffsetDeg: Double = 0.0
+    @Published var manualElOffsetDeg: Double = 0.0
+    @Published var angularSpeedDegPerSec: Double = 0.0
 
     var camFwd: SIMD3<Float> = SIMD3<Float>(0, 1, 0)
     var camRight: SIMD3<Float> = SIMD3<Float>(1, 0, 0)
     var camUp: SIMD3<Float> = SIMD3<Float>(0, 0, 1)
 
+    private var hasMotionSeed: Bool = false
+
     override init() {
         super.init()
         location.delegate = self
         location.desiredAccuracy = kCLLocationAccuracyHundredMeters
-        location.distanceFilter = 50
-        handleAuthorization(location.authorizationStatus)
+        requestLiveGPS()
         startMotion()
     }
 
     func requestLiveGPS() {
-        usingLiveGPS = true
-        locationStatusLabel = "Locating GPS..."
-        handleAuthorization(location.authorizationStatus)
+        let status = location.authorizationStatus
+        switch status {
+        case .notDetermined:
+            locationStatusLabel = "Requesting GPS..."
+            location.requestWhenInUseAuthorization()
+        case .authorizedWhenInUse, .authorizedAlways:
+            locationStatusLabel = "Locating..."
+            location.startUpdatingLocation()
+            location.requestLocation()
+        case .denied, .restricted:
+            usingLiveGPS = false
+            locationStatusLabel = "GPS Off (Manual)"
+        @unknown default:
+            location.requestWhenInUseAuthorization()
+        }
     }
 
     func setManualLocation(lat: Double, lon: Double, label: String) {
-        usingLiveGPS = false
         latitude = lat
         longitude = lon
-        locationStatusLabel = "\(label) (\(String(format: "%.2f, %.2f", lat, lon)))"
+        usingLiveGPS = false
+        locationStatusLabel = label
     }
 
     func toggleCompassTracking() {
         compassTracking.toggle()
         if compassTracking {
-            manualAzOffsetDeg = 0.0
             hasMotionSeed = false
             if !motion.isDeviceMotionActive {
                 startMotion()
@@ -57,30 +70,9 @@ final class CoreMotionSkyTracker: NSObject, ObservableObject, CLLocationManagerD
         }
     }
 
-    private func handleAuthorization(_ status: CLAuthorizationStatus) {
-        switch status {
-        case .notDetermined:
-            locationStatusLabel = "Awaiting GPS Permission"
-            location.requestWhenInUseAuthorization()
-        case .authorizedWhenInUse, .authorizedAlways:
-            location.startUpdatingLocation()
-            if CLLocationManager.headingAvailable() {
-                location.startUpdatingHeading()
-            }
-            restartMotionForTrueNorth()
-        case .denied, .restricted:
-            locationStatusLabel = "GPS Denied (Settings → Privacy)"
-        @unknown default:
-            break
-        }
-    }
-
-    private func restartMotionForTrueNorth() {
-        if motion.isDeviceMotionActive {
-            motion.stopDeviceMotionUpdates()
-        }
-        hasMotionSeed = false
-        startMotion()
+    func resetOpticalOffsets() {
+        manualAzOffsetDeg = 0.0
+        manualElOffsetDeg = 0.0
     }
 
     func startMotion() {
@@ -93,10 +85,10 @@ final class CoreMotionSkyTracker: NSObject, ObservableObject, CLLocationManagerD
         let frame: CMAttitudeReferenceFrame
         if avail.contains(.xTrueNorthZVertical) {
             frame = .xTrueNorthZVertical
-            referenceFrameLabel = "True North"
+            referenceFrameLabel = "True North (CoreMotion)"
         } else if avail.contains(.xMagneticNorthZVertical) {
             frame = .xMagneticNorthZVertical
-            referenceFrameLabel = "Magnetic North"
+            referenceFrameLabel = "Magnetic North (CoreMotion)"
         } else {
             frame = .xArbitraryCorrectedZVertical
             referenceFrameLabel = "Gyro Only"
@@ -106,11 +98,15 @@ final class CoreMotionSkyTracker: NSObject, ObservableObject, CLLocationManagerD
         motion.showsDeviceMovementDisplay = true
         motion.startDeviceMotionUpdates(using: frame, to: .main) { [weak self] data, _ in
             guard let self = self, self.compassTracking, let dm = data else { return }
-            let m = dm.attitude.rotationMatrix
 
-            let rightRef = SIMD3<Float>(Float(m.m11), Float(m.m12), Float(m.m13))
-            let upRef    = SIMD3<Float>(Float(m.m21), Float(m.m22), Float(m.m23))
-            let fwdRef   = SIMD3<Float>(Float(-m.m31), Float(-m.m32), Float(-m.m33))
+            let rr = dm.rotationRate
+            let radPerSec = sqrt(rr.x * rr.x + rr.y * rr.y + rr.z * rr.z)
+            self.angularSpeedDegPerSec = radPerSec * 180.0 / Double.pi
+
+            let m = dm.attitude.rotationMatrix
+            let fwdRef = SIMD3<Float>(Float(-m.m13), Float(-m.m23), Float(-m.m33))
+            let rightRef = SIMD3<Float>(Float(m.m11), Float(m.m21), Float(m.m31))
+            let upRef = SIMD3<Float>(Float(m.m12), Float(m.m22), Float(m.m32))
 
             func nwuToEnu(_ v: SIMD3<Float>) -> SIMD3<Float> {
                 simd_normalize(SIMD3<Float>(-v.y, v.x, v.z))
@@ -120,8 +116,9 @@ final class CoreMotionSkyTracker: NSObject, ObservableObject, CLLocationManagerD
             var r = nwuToEnu(rightRef)
             var u = nwuToEnu(upRef)
 
+            // 1. Apply azimuth (heading) calibration around world zenith Z
             if abs(self.manualAzOffsetDeg) > 0.01 {
-                let rad = Float(self.manualAzOffsetDeg * .pi / 180.0)
+                let rad = Float(self.manualAzOffsetDeg * Double.pi / 180.0)
                 let c = cos(rad), s = sin(rad)
                 func rotZ(_ v: SIMD3<Float>) -> SIMD3<Float> {
                     SIMD3<Float>(v.x * c + v.y * s, -v.x * s + v.y * c, v.z)
@@ -129,64 +126,62 @@ final class CoreMotionSkyTracker: NSObject, ObservableObject, CLLocationManagerD
                 f = rotZ(f); r = rotZ(r); u = rotZ(u)
             }
 
-            if self.hasMotionSeed {
-                let a: Float = 0.24
-                let sf = simd_normalize(self.camFwd * (1 - a) + f * a)
-                let su = simd_normalize(self.camUp * (1 - a) + u * a)
-                let sr = simd_normalize(simd_cross(sf, su))
-                let orthoU = simd_normalize(simd_cross(sr, sf))
-                self.camFwd = sf; self.camRight = sr; self.camUp = orthoU
-            } else {
-                self.camFwd = f; self.camRight = r; self.camUp = u
-                self.hasMotionSeed = true
+            // 2. Apply elevation (pitch) calibration around local camera right axis
+            if abs(self.manualElOffsetDeg) > 0.01 {
+                let rad = Float(self.manualElOffsetDeg * Double.pi / 180.0)
+                let c = cos(rad), s = sin(rad)
+                let newF = simd_normalize(f * c + u * s)
+                let newU = simd_normalize(-f * s + u * c)
+                f = newF
+                u = newU
             }
 
-            let now = CACurrentMediaTime()
-            if now - self.lastHudPublish >= 0.10 {
-                self.lastHudPublish = now
-                let curF = self.camFwd
-                self.azimuthDeg = (atan2(Double(curF.x), Double(curF.y)) * 180.0 / .pi + 360.0)
-                    .truncatingRemainder(dividingBy: 360.0)
-                self.elevationDeg = asin(max(-1.0, min(1.0, Double(curF.z)))) * 180.0 / .pi
-            }
+            self.camFwd = f
+            self.camRight = r
+            self.camUp = u
+            self.hasMotionSeed = true
+            self.azimuthDeg = (atan2(Double(f.x), Double(f.y)) * 180.0 / Double.pi + 360.0).truncatingRemainder(dividingBy: 360.0)
+            self.elevationDeg = asin(max(-1.0, min(1.0, Double(f.z)))) * 180.0 / Double.pi
         }
     }
 
     func updateManualCamera(azDeg: Double, elDeg: Double) {
         self.azimuthDeg = (azDeg.truncatingRemainder(dividingBy: 360.0) + 360.0).truncatingRemainder(dividingBy: 360.0)
         self.elevationDeg = max(-85.0, min(89.0, elDeg))
-        let a = Float(self.azimuthDeg * .pi / 180.0)
-        let e = Float(self.elevationDeg * .pi / 180.0)
+        let a = Float(self.azimuthDeg * Double.pi / 180.0)
+        let e = Float(self.elevationDeg * Double.pi / 180.0)
         let ce = cos(e)
         let fwd = SIMD3<Float>(ce * sin(a), ce * cos(a), sin(e))
         let right = simd_normalize(SIMD3<Float>(cos(a), -sin(a), 0))
         let up = simd_cross(right, fwd)
-        self.camFwd = fwd; self.camRight = right; self.camUp = up
+        self.camFwd = fwd
+        self.camRight = right
+        self.camUp = up
     }
 
     func locationManagerDidChangeAuthorization(_ manager: CLLocationManager) {
-        handleAuthorization(manager.authorizationStatus)
-    }
-
-    func locationManager(_ manager: CLLocationManager, didUpdateLocations locations: [CLLocation]) {
-        guard usingLiveGPS, let loc = locations.last else { return }
-        DispatchQueue.main.async {
-            self.latitude = loc.coordinate.latitude
-            self.longitude = loc.coordinate.longitude
-            let latDir = self.latitude >= 0 ? "N" : "S"
-            let lonDir = self.longitude >= 0 ? "E" : "W"
-            self.locationStatusLabel = String(
-                format: "Live GPS · %.2f°%@, %.2f°%@",
-                abs(self.latitude), latDir, abs(self.longitude), lonDir
-            )
+        let status = manager.authorizationStatus
+        if status == .authorizedWhenInUse || status == .authorizedAlways {
+            locationStatusLabel = "Locating..."
+            manager.startUpdatingLocation()
+            manager.requestLocation()
+        } else if status == .denied || status == .restricted {
+            usingLiveGPS = false
+            locationStatusLabel = "GPS Off (Manual)"
         }
     }
 
+    func locationManager(_ manager: CLLocationManager, didUpdateLocations locations: [CLLocation]) {
+        guard let loc = locations.last else { return }
+        latitude = loc.coordinate.latitude
+        longitude = loc.coordinate.longitude
+        usingLiveGPS = true
+        locationStatusLabel = String(format: "%.2f°, %.2f°", latitude, longitude)
+    }
+
     func locationManager(_ manager: CLLocationManager, didFailWithError error: Error) {
-        DispatchQueue.main.async {
-            if self.usingLiveGPS && self.locationStatusLabel == "Locating GPS..." {
-                self.locationStatusLabel = "GPS Signal Weak (Retry in Prefs)"
-            }
+        if !usingLiveGPS {
+            locationStatusLabel = "Default (OH)"
         }
     }
 }
