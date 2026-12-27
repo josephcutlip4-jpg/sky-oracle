@@ -183,8 +183,8 @@ final class ARCameraController: NSObject, AVCaptureVideoDataOutputSampleBufferDe
 
         guard sampleCount > 0 else { return }
         let meanLuma = Double(sumLuma) / Double(sampleCount)
-        let minPeak = isSun ? 235 : 195
-        let minContrast = isSun ? 25.0 : 52.0
+        let minPeak = isSun ? 238 : 220
+        let minContrast = isSun ? 28.0 : 68.0
         guard maxLuma >= minPeak, Double(maxLuma) - meanLuma >= minContrast else {
             DispatchQueue.main.async { [weak self] in
                 self?.onAnchorDetected?(nil, 0.0)

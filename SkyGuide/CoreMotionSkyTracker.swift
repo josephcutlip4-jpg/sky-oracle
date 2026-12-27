@@ -103,10 +103,12 @@ final class CoreMotionSkyTracker: NSObject, ObservableObject, CLLocationManagerD
             let radPerSec = sqrt(rr.x * rr.x + rr.y * rr.y + rr.z * rr.z)
             self.angularSpeedDegPerSec = radPerSec * 180.0 / Double.pi
 
+            // CMRotationMatrix transforms Reference -> Device, so device axes in Reference
+            // frame are the ROWS (transpose R^T), NOT the columns!
             let m = dm.attitude.rotationMatrix
-            let fwdRef = SIMD3<Float>(Float(-m.m13), Float(-m.m23), Float(-m.m33))
-            let rightRef = SIMD3<Float>(Float(m.m11), Float(m.m21), Float(m.m31))
-            let upRef = SIMD3<Float>(Float(m.m12), Float(m.m22), Float(m.m32))
+            let rightRef = SIMD3<Float>(Float(m.m11), Float(m.m12), Float(m.m13))
+            let upRef    = SIMD3<Float>(Float(m.m21), Float(m.m22), Float(m.m23))
+            let fwdRef   = SIMD3<Float>(Float(-m.m31), Float(-m.m32), Float(-m.m33))
 
             func nwuToEnu(_ v: SIMD3<Float>) -> SIMD3<Float> {
                 simd_normalize(SIMD3<Float>(-v.y, v.x, v.z))
