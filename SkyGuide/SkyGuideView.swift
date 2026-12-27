@@ -66,7 +66,11 @@ struct SkyGuideView: View {
 
     // Live Camera AR + Surreal 3D Visuals
     @State private var arMode: Bool = false
-    @State private var arCameraOpacity: Double = 0.72
+    @State private var arCameraOpacity: Double = 0.76
+    @State private var arBaseFov: Float = 38.0
+    @State private var arZoomFactor: CGFloat = 1.0
+    @State private var baseArZoom: CGFloat = 1.0
+    @State private var dragStartAzOffset: Double? = nil
     @State private var showSurreal3D: Bool = true
     @State private var showMeteors: Bool = true
     @State private var showOutdoorLandscape: Bool = true
@@ -78,7 +82,7 @@ struct SkyGuideView: View {
     @State private var showMilkyWay: Bool = true
     @State private var showDeepSky: Bool = true
     @State private var showAtmosphere: Bool = true
-    @State private var seeThroughGround: Bool = true
+    @State private var seeThroughGround: Bool = false
     @State private var showAltAzGrid: Bool = false
     @State private var showLabels: Bool = true
 
@@ -232,11 +236,16 @@ struct SkyGuideView: View {
             }
         }
         if arMode {
-            fovDeg = 63.0
-            baseFov = 63.0
+            arZoomFactor = 1.0
+            baseArZoom = 1.0
+            fovDeg = arBaseFov
+            baseFov = arBaseFov
             if !tracker.compassTracking {
                 tracker.toggleCompassTracking()
             }
+        } else {
+            fovDeg = 64.0
+            baseFov = 64.0
         }
     }
 
@@ -467,7 +476,7 @@ struct SkyGuideView: View {
     private func drawOutdoorLandscape(ctx: GraphicsContext, size: CGSize, t: TimeInterval) {
         guard showOutdoorLandscape && !arMode else { return }
         let dl = effectiveDaylightFactor()
-        let groundAlpha: Double = seeThroughGround ? 0.55 : 0.98
+        let groundAlpha: Double = seeThroughGround ? 0.48 : 1.0
         let nadir = screenNadirVector()
 
         drawGroundHemisphere(ctx: ctx, size: size, daylight: dl, groundAlpha: groundAlpha, nadir: nadir)
@@ -1128,6 +1137,7 @@ struct SkyGuideView: View {
         var focusPath = Path()
         var focusNodes: [CGPoint] = []
         var focusSegs: [(CGPoint, CGPoint)] = []
+        var placedLabels: [CGPoint] = []
 
         for c in Self.allConstellations {
             let isFocus = (c.id == focusId)
@@ -1150,22 +1160,28 @@ struct SkyGuideView: View {
                     } else { prev = nil }
                 }
             }
-            if showLabels {
+            if showLabels && (isFocus || fovDeg < 74.0) {
                 let enuL = eqToEnu * c.labelVec
-                if seeThroughGround || enuL.z >= -0.02, let lp = project(enu: enuL, size: size) {
-                    let isDay = effectiveDaylightFactor() >= 0.5 || arMode
-                    let lblColor = isFocus
-                        ? Color.white.opacity(0.98)
-                        : (isDay
-                            ? Color.white.opacity(0.76)
-                            : Color(red: 0.55, green: 0.68, blue: 0.88).opacity(0.45))
-                    ctx.draw(
-                        Text(c.name.uppercased())
-                            .font(.system(size: isFocus ? 11.5 : 9.5, weight: isFocus ? .semibold : .medium))
-                            .tracking(1.2)
-                            .foregroundColor(lblColor),
-                        at: lp
-                    )
+                if seeThroughGround || enuL.z >= 0.0, let lp = project(enu: enuL, size: size) {
+                    let tooClose = !isFocus && placedLabels.contains { existing in
+                        abs(existing.x - lp.x) < 64.0 && abs(existing.y - lp.y) < 18.0
+                    }
+                    if !tooClose {
+                        placedLabels.append(lp)
+                        let isDay = effectiveDaylightFactor() >= 0.5 || arMode
+                        let lblColor = isFocus
+                            ? Color.white.opacity(0.98)
+                            : (isDay
+                                ? Color.white.opacity(0.72)
+                                : Color(red: 0.55, green: 0.68, blue: 0.88).opacity(0.46))
+                        ctx.draw(
+                            Text(c.name.uppercased())
+                                .font(.system(size: isFocus ? 11.5 : 9.2, weight: isFocus ? .semibold : .medium))
+                                .tracking(1.1)
+                                .foregroundColor(lblColor),
+                            at: lp
+                        )
+                    }
                 }
             }
         }
@@ -1366,11 +1382,17 @@ struct SkyGuideView: View {
         }
 
         if showLabels {
-            for st in SkyLoreCatalog.brightStars where (fovDeg < 52 || st.mag < 1.9) {
+            var placedStarLabels: [CGPoint] = []
+            for st in SkyLoreCatalog.brightStars where (fovDeg < 48 || st.mag < 1.55) {
                 let enu = eqToEnu * st.eqVec
-                if !seeThroughGround && enu.z < -0.02 { continue }
+                if !seeThroughGround && enu.z < 0.0 { continue }
                 if let p = project(enu: enu, size: size) {
-                    ctx.draw(Text(st.name).font(.system(size: 10.5, weight: .regular)).foregroundColor(.white.opacity(0.80)), at: CGPoint(x: p.x + 11, y: p.y - 6))
+                    let pt = CGPoint(x: p.x + 11, y: p.y - 6)
+                    let overlap = placedStarLabels.contains { abs($0.x - pt.x) < 52.0 && abs($0.y - pt.y) < 16.0 }
+                    if !overlap {
+                        placedStarLabels.append(pt)
+                        ctx.draw(Text(st.name).font(.system(size: 10.2, weight: .regular)).foregroundColor(.white.opacity(0.78)), at: pt)
+                    }
                 }
             }
         }
@@ -1565,9 +1587,19 @@ struct SkyGuideView: View {
                 // 0. Live Rear Camera AR OR Real-Time Day/Twilight/Night Sky Dome
                 if arMode {
                     Color.black.ignoresSafeArea()
-                    ARCameraView(isActive: arMode)
-                        .opacity(arCameraOpacity)
-                        .ignoresSafeArea()
+                    ARCameraView(
+                        isActive: arMode,
+                        zoomFactor: arZoomFactor,
+                        onOpticalFovDetected: { detectedFov in
+                            arBaseFov = detectedFov
+                            if arMode {
+                                fovDeg = detectedFov / Float(arZoomFactor)
+                                baseFov = fovDeg
+                            }
+                        }
+                    )
+                    .opacity(arCameraOpacity)
+                    .ignoresSafeArea()
                 } else {
                     skyDomeGradient(daylight: showAtmosphere ? effectiveDaylightFactor() : 0.0)
                         .ignoresSafeArea()
@@ -1591,7 +1623,7 @@ struct SkyGuideView: View {
                         let solarSystem = SkyLoreCatalog.liveSolarSystem()
                         drawSoftBands(ctx: ctx, size: size, eqToEnu: eqToEnu, solarSystem: solarSystem, t: t)
                         if showOutdoorLandscape && !arMode {
-                            drawHorizonAirglow(ctx: ctx, size: size, daylight: effectiveDaylightFactor(), groundAlpha: seeThroughGround ? 0.55 : 0.98)
+                            drawHorizonAirglow(ctx: ctx, size: size, daylight: effectiveDaylightFactor(), groundAlpha: seeThroughGround ? 0.48 : 1.0)
                         }
                         drawGridAndHorizon(ctx: ctx, size: size)
                         drawConstellations(ctx: ctx, size: size, eqToEnu: eqToEnu, t: t)
@@ -1608,12 +1640,36 @@ struct SkyGuideView: View {
                     .onTapGesture { pt in handleTap(at: pt, in: geo.size) }
                     .gesture(
                         MagnificationGesture()
-                            .onChanged { val in fovDeg = max(8.0, min(105.0, baseFov / Float(val))) }
-                            .onEnded { _ in baseFov = fovDeg }
+                            .onChanged { val in
+                                if arMode {
+                                    let z = max(1.0, min(5.0, baseArZoom * val))
+                                    arZoomFactor = z
+                                    fovDeg = arBaseFov / Float(z)
+                                } else {
+                                    fovDeg = max(8.0, min(105.0, baseFov / Float(val)))
+                                }
+                            }
+                            .onEnded { _ in
+                                if arMode {
+                                    baseArZoom = arZoomFactor
+                                    baseFov = fovDeg
+                                } else {
+                                    baseFov = fovDeg
+                                }
+                            }
                     )
                     .simultaneousGesture(
                         DragGesture(minimumDistance: 12)
                             .onChanged { val in
+                                if arMode && tracker.compassTracking {
+                                    if dragStartAzOffset == nil {
+                                        dragStartAzOffset = tracker.manualAzOffsetDeg
+                                    }
+                                    let degPerPt = Double(fovDeg) / max(320.0, Double(geo.size.width))
+                                    let nextOffset = (dragStartAzOffset ?? 0.0) - Double(val.translation.width) * degPerPt * 0.65
+                                    tracker.manualAzOffsetDeg = max(-25.0, min(25.0, nextOffset))
+                                    return
+                                }
                                 guard !tracker.compassTracking else { return }
                                 if dragStartAz == nil {
                                     dragStartAz = tracker.azimuthDeg
@@ -1628,6 +1684,7 @@ struct SkyGuideView: View {
                             .onEnded { _ in
                                 dragStartAz = nil
                                 dragStartEl = nil
+                                dragStartAzOffset = nil
                             }
                     )
 
@@ -1675,6 +1732,22 @@ struct SkyGuideView: View {
                     }
                     .padding(.horizontal, 14)
                     .padding(.top, 10)
+
+                    if arMode && abs(tracker.manualAzOffsetDeg) > 0.25 {
+                        Button(action: { tracker.manualAzOffsetDeg = 0.0 }) {
+                            HStack(spacing: 6) {
+                                Image(systemName: "scope")
+                                    .font(.system(size: 11))
+                                Text(String(format: "AR Align %+.1f° · Tap to Reset", tracker.manualAzOffsetDeg))
+                                    .font(.system(size: 11, weight: .semibold))
+                            }
+                            .foregroundColor(.cyan)
+                            .padding(.horizontal, 11)
+                            .padding(.vertical, 5)
+                            .background(.ultraThinMaterial, in: Capsule())
+                        }
+                        .padding(.top, 4)
+                    }
 
                     Spacer()
 
